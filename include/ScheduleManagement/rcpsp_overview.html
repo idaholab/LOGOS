@@ -1,0 +1,257 @@
+
+
+<!DOCTYPE html>
+<html class="writer-html5" lang="en" data-content_root="../../">
+<head>
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>The Resource-Constrained Project Scheduling Problem &mdash; LOGOS 1.0.0 documentation</title>
+      <link rel="stylesheet" type="text/css" href="../../_static/pygments.css?v=b86133f3" />
+      <link rel="stylesheet" type="text/css" href="../../_static/css/theme.css?v=9edc463e" />
+      <link rel="stylesheet" type="text/css" href="../../_static/copybutton.css?v=76b2166b" />
+
+  
+      <script src="../../_static/jquery.js?v=5d32c60e"></script>
+      <script src="../../_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
+      <script src="../../_static/documentation_options.js?v=8d563738"></script>
+      <script src="../../_static/doctools.js?v=9bcbadda"></script>
+      <script src="../../_static/sphinx_highlight.js?v=dc90522c"></script>
+      <script src="../../_static/clipboard.min.js?v=a7894cd8"></script>
+      <script src="../../_static/copybutton.js?v=f281be69"></script>
+      <script crossorigin="anonymous" integrity="sha256-Ae2Vz/4ePdIu6ZyI/5ZGsYnb+m0JlOmKPjt6XZ9JJkA=" src="https://cdnjs.cloudflare.com/ajax/libs/require.js/2.3.4/require.min.js"></script>
+      <script>window.MathJax = {"tex": {"inlineMath": [["$", "$"], ["\\(", "\\)"]], "processEscapes": true, "tags": "ams", "tagSide": "right", "tagIndent": "0.8em"}, "options": {"ignoreHtmlClass": "tex2jax_ignore|mathjax_ignore|document", "processHtmlClass": "tex2jax_process|mathjax_process|math|output_area"}}</script>
+      <script defer="defer" src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+    <script src="../../_static/js/theme.js"></script>
+    <link rel="index" title="Index" href="../../genindex.html" />
+    <link rel="search" title="Search" href="../../search.html" />
+    <link rel="next" title="The Pert Scheduling Class" href="pert.html" />
+    <link rel="prev" title="Planning and Resource Intelligence for Schedule Management" href="index.html" /> 
+</head>
+
+<body class="wy-body-for-nav"> 
+  <div class="wy-grid-for-nav">
+    <nav data-toggle="wy-nav-shift" class="wy-nav-side">
+      <div class="wy-side-scroll">
+        <div class="wy-side-nav-search" >
+
+          
+          
+          <a href="../../index.html" class="icon icon-home">
+            LOGOS
+          </a>
+<div role="search">
+  <form id="rtd-search-form" class="wy-form" action="../../search.html" method="get">
+    <input type="text" name="q" placeholder="Search docs" aria-label="Search docs" />
+    <input type="hidden" name="check_keywords" value="yes" />
+    <input type="hidden" name="area" value="default" />
+  </form>
+</div>
+        </div><div class="wy-menu wy-menu-vertical" data-spy="affix" role="navigation" aria-label="Navigation menu">
+              <p class="caption" role="heading"><span class="caption-text">Contents:</span></p>
+<ul class="current">
+<li class="toctree-l1"><a class="reference internal" href="../../Introduction.html">Introduction</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../ModelingComponents.html">Overview of Capital Budgeting Modeling Components</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../DeterministicCapitalBudgeting.html">Deterministic Capital Budgeting</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../StochasticCapitalBudgeting.html">Prioritizing Project Selection to Hedge Against Uncertainty</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../DRO.html">Distributionally Robust Optimization</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../CVaR.html">Risk-Based Stochastic Capital Budgeting using Conditional Value-at-Risk</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../rcpsp.html">Resource-Constrained Project Scheduling Problem (RCPSP)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../rcpsp.html#the-pert-class">The <code class="docutils literal notranslate"><span class="pre">Pert</span></code> Class</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../PluginForRavenCode.html">Plugin for the RAVEN Code</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../CashflowAndNPVModels.html">SSC Cashflow and NPV Models</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../Knapsack.html">Knapsack Models</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../CPM.html">Critical Path Model (CPM)</a></li>
+<li class="toctree-l1 current"><a class="reference internal" href="index.html">Planning and Resource Intelligence for Schedule Management</a><ul class="current">
+<li class="toctree-l2 current"><a class="current reference internal" href="#">The Resource-Constrained Project Scheduling Problem</a><ul>
+<li class="toctree-l3"><a class="reference internal" href="#problem-statement">Problem statement</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#notation">Notation</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#complexity-and-solution-approaches">Complexity and solution approaches</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#extensions-modeled-in-logos">Extensions modeled in LOGOS</a></li>
+</ul>
+</li>
+<li class="toctree-l2"><a class="reference internal" href="pert.html">The <code class="docutils literal notranslate"><span class="pre">Pert</span></code> Scheduling Class</a></li>
+<li class="toctree-l2"><a class="reference internal" href="priority_rules.html">Priority Rules</a></li>
+</ul>
+</li>
+</ul>
+
+        </div>
+      </div>
+    </nav>
+
+    <section data-toggle="wy-nav-shift" class="wy-nav-content-wrap"><nav class="wy-nav-top" aria-label="Mobile navigation menu" >
+          <i data-toggle="wy-nav-top" class="fa fa-bars"></i>
+          <a href="../../index.html">LOGOS</a>
+      </nav>
+
+      <div class="wy-nav-content">
+        <div class="rst-content">
+          <div role="navigation" aria-label="Page navigation">
+  <ul class="wy-breadcrumbs">
+      <li><a href="../../index.html" class="icon icon-home" aria-label="Home"></a></li>
+          <li class="breadcrumb-item"><a href="index.html">Planning and Resource Intelligence for Schedule Management</a></li>
+      <li class="breadcrumb-item active">The Resource-Constrained Project Scheduling Problem</li>
+      <li class="wy-breadcrumbs-aside">
+            <a href="../../_sources/include/ScheduleManagement/rcpsp_overview.rst.txt" rel="nofollow"> View page source</a>
+      </li>
+  </ul>
+  <hr/>
+</div>
+          <div role="main" class="document" itemscope="itemscope" itemtype="http://schema.org/Article">
+           <div itemprop="articleBody">
+             
+  <section id="the-resource-constrained-project-scheduling-problem">
+<span id="sec-sm-rcpsp"></span><h1>The Resource-Constrained Project Scheduling Problem<a class="headerlink" href="#the-resource-constrained-project-scheduling-problem" title="Link to this heading"></a></h1>
+<section id="problem-statement">
+<h2>Problem statement<a class="headerlink" href="#problem-statement" title="Link to this heading"></a></h2>
+<p>The resource-constrained project scheduling problem (RCPSP) asks for start
+times for the activities of a project so that the project finishes as early as
+possible. Precedence relations between activities and limited renewable
+resources must both be respected <span class="bibtex-citation" id="id1">[<a class="reference internal" href="../../index.html#id9" title="J. Błażewicz, J. K. Lenstra, and A. H. G. Rinnooy Kan. Scheduling subject to resource constraints: classification and complexity. Discrete Applied Mathematics, 5(1):11–24, 1983.">8</a>, <a class="reference internal" href="../../index.html#id15" title="R. Kolisch and S. Hartmann. Heuristic algorithms for the resource-constrained project scheduling problem: classification and computational analysis. In J. W\c eglarz, editor, Project Scheduling: Recent Models, Algorithms and Applications, pages 147–178. Kluwer Academic Publishers, Boston, 1999.">9</a>]</span>.</p>
+<p>A project consists of a set <span class="math notranslate nohighlight">\(J = \{0, 1, \dots, n, n+1\}\)</span> of activities.
+Activities <span class="math notranslate nohighlight">\(0\)</span> and <span class="math notranslate nohighlight">\(n+1\)</span> are dummy activities with zero duration.
+They mark the start and the end of the project. Each real activity
+<span class="math notranslate nohighlight">\(j\)</span> has a duration <span class="math notranslate nohighlight">\(d_j\)</span>, and once it starts it runs without
+interruption. The precedence relations form a directed acyclic graph (the
+<em>activity-on-node</em> network). Activity <span class="math notranslate nohighlight">\(j\)</span> cannot start before all of its
+immediate predecessors <span class="math notranslate nohighlight">\(P_j\)</span> have finished. A set <span class="math notranslate nohighlight">\(K\)</span> of renewable
+resources is available. Resource <span class="math notranslate nohighlight">\(k\)</span> provides <span class="math notranslate nohighlight">\(a_k\)</span> units in every
+period, and activity <span class="math notranslate nohighlight">\(j\)</span> uses <span class="math notranslate nohighlight">\(r_{jk}\)</span> units of resource <span class="math notranslate nohighlight">\(k\)</span>
+in every period in which it is in process.</p>
+<p>A schedule is a vector of start times <span class="math notranslate nohighlight">\((s_0, s_1, \dots, s_{n+1})\)</span> with
+finish times <span class="math notranslate nohighlight">\(f_j = s_j + d_j\)</span>. Let <span class="math notranslate nohighlight">\(\mathcal{A}(t)\)</span> be the set of
+activities in process at time <span class="math notranslate nohighlight">\(t\)</span>. A schedule is <em>feasible</em> if</p>
+<div class="math notranslate nohighlight" id="equation-include-schedulemanagement-rcpsp-overview-0">
+<span class="eqno">(63)<a class="headerlink" href="#equation-include-schedulemanagement-rcpsp-overview-0" title="Link to this equation"></a></span>\[\begin{split}\begin{aligned}
+&amp; s_j \ge f_i, &amp;&amp; \forall j \in J,\; i \in P_j, \\
+&amp; \sum_{j \in \mathcal{A}(t)} r_{jk} \le a_k, &amp;&amp; \forall k \in K,\; \forall t, \\
+&amp; s_0 = 0 .
+\end{aligned}\end{split}\]</div>
+<p>The objective is to minimize the makespan <span class="math notranslate nohighlight">\(f_{n+1}\)</span>. A time-indexed
+mixed-integer formulation of this problem, solved exactly with Pyomo, is given
+in <a class="reference internal" href="../rcpsp.html#sec-rcpsp"><span class="std std-ref">Resource-Constrained Project Scheduling Problem (RCPSP)</span></a>.</p>
+</section>
+<section id="notation">
+<h2>Notation<a class="headerlink" href="#notation" title="Link to this heading"></a></h2>
+<p>The following symbols are used throughout this section.</p>
+<table class="docutils align-default">
+<colgroup>
+<col style="width: 25.0%" />
+<col style="width: 75.0%" />
+</colgroup>
+<thead>
+<tr class="row-odd"><th class="head"><p>Symbol</p></th>
+<th class="head"><p>Meaning</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><span class="math notranslate nohighlight">\(j\)</span>, <span class="math notranslate nohighlight">\(n\)</span></p></td>
+<td><p>an activity; the number of real activities</p></td>
+</tr>
+<tr class="row-odd"><td><p><span class="math notranslate nohighlight">\(d_j\)</span></p></td>
+<td><p>duration of activity <span class="math notranslate nohighlight">\(j\)</span> (hours)</p></td>
+</tr>
+<tr class="row-even"><td><p><span class="math notranslate nohighlight">\(P_j\)</span>, <span class="math notranslate nohighlight">\(S_j\)</span></p></td>
+<td><p>immediate predecessors / immediate successors of <span class="math notranslate nohighlight">\(j\)</span></p></td>
+</tr>
+<tr class="row-odd"><td><p><span class="math notranslate nohighlight">\(\bar P_j\)</span>, <span class="math notranslate nohighlight">\(\bar S_j\)</span></p></td>
+<td><p>all (transitive) predecessors / successors of <span class="math notranslate nohighlight">\(j\)</span></p></td>
+</tr>
+<tr class="row-even"><td><p><span class="math notranslate nohighlight">\(ES_j, EF_j, LS_j, LF_j\)</span></p></td>
+<td><p>early start, early finish, late start, and late finish from the CPM
+analysis (see <a class="reference internal" href="../rcpsp.html#sec-pert-class"><span class="std std-ref">The Pert Class</span></a>)</p></td>
+</tr>
+<tr class="row-odd"><td><p><span class="math notranslate nohighlight">\(TF_j = LS_j - ES_j\)</span></p></td>
+<td><p>total float (slack) of <span class="math notranslate nohighlight">\(j\)</span></p></td>
+</tr>
+<tr class="row-even"><td><p><span class="math notranslate nohighlight">\(K\)</span></p></td>
+<td><p>set of renewable resources. In LOGOS this includes crew skills,
+equipment items, and location zones</p></td>
+</tr>
+<tr class="row-odd"><td><p><span class="math notranslate nohighlight">\(r_{jk}\)</span></p></td>
+<td><p>demand of activity <span class="math notranslate nohighlight">\(j\)</span> for resource <span class="math notranslate nohighlight">\(k\)</span></p></td>
+</tr>
+<tr class="row-even"><td><p><span class="math notranslate nohighlight">\(a_k\)</span></p></td>
+<td><p>maximum availability (capacity) of resource <span class="math notranslate nohighlight">\(k\)</span></p></td>
+</tr>
+</tbody>
+</table>
+</section>
+<section id="complexity-and-solution-approaches">
+<h2>Complexity and solution approaches<a class="headerlink" href="#complexity-and-solution-approaches" title="Link to this heading"></a></h2>
+<p>The RCPSP generalizes the job-shop scheduling problem and is strongly NP-hard
+<span class="bibtex-citation" id="id2">[<a class="reference internal" href="../../index.html#id9" title="J. Błażewicz, J. K. Lenstra, and A. H. G. Rinnooy Kan. Scheduling subject to resource constraints: classification and complexity. Discrete Applied Mathematics, 5(1):11–24, 1983.">8</a>]</span>. Exact methods, such as the mixed-integer program in
+<a class="reference internal" href="../rcpsp.html#sec-rcpsp"><span class="std std-ref">Resource-Constrained Project Scheduling Problem (RCPSP)</span></a> or branch-and-bound, prove optimality for projects with up to
+a few dozen activities. Outage schedules with hundreds or thousands of
+activities and side constraints are beyond their reach in practical run times.
+Practical tools therefore rely on heuristics
+<span class="bibtex-citation" id="id3">[<a class="reference internal" href="../../index.html#id15" title="R. Kolisch and S. Hartmann. Heuristic algorithms for the resource-constrained project scheduling problem: classification and computational analysis. In J. W\c eglarz, editor, Project Scheduling: Recent Models, Algorithms and Applications, pages 147–178. Kluwer Academic Publishers, Boston, 1999.">9</a>, <a class="reference internal" href="../../index.html#id16" title="S. Hartmann and R. Kolisch. Experimental evaluation of state-of-the-art heuristics for the resource-constrained project scheduling problem. European Journal of Operational Research, 127(2):394–407, 2000.">10</a>, <a class="reference internal" href="../../index.html#id17" title="R. Kolisch and S. Hartmann. Experimental investigation of heuristics for resource-constrained project scheduling: an update. European Journal of Operational Research, 174(1):23–37, 2006.">11</a>]</span>. These
+fall into two families:</p>
+<ul class="simple">
+<li><p><strong>Priority-rule-based heuristics.</strong> A <em>schedule generation scheme</em> (SGS)
+builds a feasible schedule step by step, and a <em>priority rule</em> decides which
+activity to schedule next <span class="bibtex-citation" id="id4">[<a class="reference internal" href="../../index.html#id14" title="R. Kolisch. Serial and parallel resource-constrained project scheduling methods revisited: theory and computation. European Journal of Operational Research, 90(2):320–333, 1996.">12</a>, <a class="reference internal" href="../../index.html#id13" title="R. Kolisch. Efficient priority rules for the resource-constrained project scheduling problem. Journal of Operations Management, 14(3):179–192, 1996.">13</a>]</span>. The <em>serial</em>
+SGS takes the activities one at a time in priority order and starts each at
+its earliest precedence- and resource-feasible time. The <em>parallel</em> SGS
+moves forward in time. At each decision point it starts as many eligible
+activities as the remaining resources allow, in priority order. One pass
+takes milliseconds to seconds, even for large networks. The priority rules
+available in LOGOS are described in <a class="reference internal" href="priority_rules.html#sec-priority-rules"><span class="std std-ref">Priority Rules</span></a>.</p></li>
+<li><p><strong>Metaheuristics.</strong> Genetic algorithms, large neighborhood search, and
+related methods search over the representations that an SGS decodes, such
+as priority vectors or activity lists <span class="bibtex-citation" id="id5">[<a class="reference internal" href="../../index.html#id32" title="S. Hartmann. A competitive genetic algorithm for resource-constrained project scheduling. Naval Research Logistics, 45(7):733–750, 1998.">14</a>]</span>. They trade
+computing time for schedule quality, and they usually start from solutions
+produced by priority rules.</p></li>
+</ul>
+</section>
+<section id="extensions-modeled-in-logos">
+<h2>Extensions modeled in LOGOS<a class="headerlink" href="#extensions-modeled-in-logos" title="Link to this heading"></a></h2>
+<p>Nuclear outage planning needs several features beyond the classical RCPSP. The
+LOGOS scheduler supports the following:</p>
+<ul class="simple">
+<li><p>time-varying resource availability and shift calendars;</p></li>
+<li><p>crew skill substitution, zone-locked equipment, and multi-zone location
+occupancy;</p></li>
+<li><p>consumable (non-renewable) resources with restocking;</p></li>
+<li><p>plant system-state (isolation) conflicts and radiation-dose budgets;</p></li>
+<li><p>finish-to-start lags, mobilization lead times, regulatory time windows, and
+hold points;</p></li>
+<li><p>multiple execution modes per activity (the multi-mode RCPSP).</p></li>
+</ul>
+<p>The modeling details are given in <a class="reference internal" href="../rcpsp.html#sec-pert-class"><span class="std std-ref">The Pert Class</span></a>.</p>
+</section>
+</section>
+
+
+           </div>
+          </div>
+          <footer><div class="rst-footer-buttons" role="navigation" aria-label="Footer">
+        <a href="index.html" class="btn btn-neutral float-left" title="Planning and Resource Intelligence for Schedule Management" accesskey="p" rel="prev"><span class="fa fa-arrow-circle-left" aria-hidden="true"></span> Previous</a>
+        <a href="pert.html" class="btn btn-neutral float-right" title="The Pert Scheduling Class" accesskey="n" rel="next">Next <span class="fa fa-arrow-circle-right" aria-hidden="true"></span></a>
+    </div>
+
+  <hr/>
+
+  <div role="contentinfo">
+    <p>&#169; Copyright Copyright 2020, Battelle Energy Alliance, LLC ALL RIGHTS RESERVED.</p>
+  </div>
+
+  Built with <a href="https://www.sphinx-doc.org/">Sphinx</a> using a
+    <a href="https://github.com/readthedocs/sphinx_rtd_theme">theme</a>
+    provided by <a href="https://readthedocs.org">Read the Docs</a>.
+   
+
+</footer>
+        </div>
+      </div>
+    </section>
+  </div>
+  <script>
+      jQuery(function () {
+          SphinxRtdTheme.Navigation.enable(true);
+      });
+  </script> 
+
+</body>
+</html>

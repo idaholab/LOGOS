@@ -1,0 +1,407 @@
+
+
+<!DOCTYPE html>
+<html class="writer-html5" lang="en" data-content_root="../../">
+<head>
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>The Pert Scheduling Class &mdash; LOGOS 1.0.0 documentation</title>
+      <link rel="stylesheet" type="text/css" href="../../_static/pygments.css?v=b86133f3" />
+      <link rel="stylesheet" type="text/css" href="../../_static/css/theme.css?v=9edc463e" />
+      <link rel="stylesheet" type="text/css" href="../../_static/copybutton.css?v=76b2166b" />
+
+  
+      <script src="../../_static/jquery.js?v=5d32c60e"></script>
+      <script src="../../_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
+      <script src="../../_static/documentation_options.js?v=8d563738"></script>
+      <script src="../../_static/doctools.js?v=9bcbadda"></script>
+      <script src="../../_static/sphinx_highlight.js?v=dc90522c"></script>
+      <script src="../../_static/clipboard.min.js?v=a7894cd8"></script>
+      <script src="../../_static/copybutton.js?v=f281be69"></script>
+      <script crossorigin="anonymous" integrity="sha256-Ae2Vz/4ePdIu6ZyI/5ZGsYnb+m0JlOmKPjt6XZ9JJkA=" src="https://cdnjs.cloudflare.com/ajax/libs/require.js/2.3.4/require.min.js"></script>
+      <script>window.MathJax = {"tex": {"inlineMath": [["$", "$"], ["\\(", "\\)"]], "processEscapes": true, "tags": "ams", "tagSide": "right", "tagIndent": "0.8em"}, "options": {"ignoreHtmlClass": "tex2jax_ignore|mathjax_ignore|document", "processHtmlClass": "tex2jax_process|mathjax_process|math|output_area"}}</script>
+      <script defer="defer" src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+    <script src="../../_static/js/theme.js"></script>
+    <link rel="index" title="Index" href="../../genindex.html" />
+    <link rel="search" title="Search" href="../../search.html" />
+    <link rel="next" title="Priority Rules" href="priority_rules.html" />
+    <link rel="prev" title="The Resource-Constrained Project Scheduling Problem" href="rcpsp_overview.html" /> 
+</head>
+
+<body class="wy-body-for-nav"> 
+  <div class="wy-grid-for-nav">
+    <nav data-toggle="wy-nav-shift" class="wy-nav-side">
+      <div class="wy-side-scroll">
+        <div class="wy-side-nav-search" >
+
+          
+          
+          <a href="../../index.html" class="icon icon-home">
+            LOGOS
+          </a>
+<div role="search">
+  <form id="rtd-search-form" class="wy-form" action="../../search.html" method="get">
+    <input type="text" name="q" placeholder="Search docs" aria-label="Search docs" />
+    <input type="hidden" name="check_keywords" value="yes" />
+    <input type="hidden" name="area" value="default" />
+  </form>
+</div>
+        </div><div class="wy-menu wy-menu-vertical" data-spy="affix" role="navigation" aria-label="Navigation menu">
+              <p class="caption" role="heading"><span class="caption-text">Contents:</span></p>
+<ul class="current">
+<li class="toctree-l1"><a class="reference internal" href="../../Introduction.html">Introduction</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../ModelingComponents.html">Overview of Capital Budgeting Modeling Components</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../DeterministicCapitalBudgeting.html">Deterministic Capital Budgeting</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../StochasticCapitalBudgeting.html">Prioritizing Project Selection to Hedge Against Uncertainty</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../DRO.html">Distributionally Robust Optimization</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../CVaR.html">Risk-Based Stochastic Capital Budgeting using Conditional Value-at-Risk</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../rcpsp.html">Resource-Constrained Project Scheduling Problem (RCPSP)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../rcpsp.html#the-pert-class">The <code class="docutils literal notranslate"><span class="pre">Pert</span></code> Class</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../PluginForRavenCode.html">Plugin for the RAVEN Code</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../CashflowAndNPVModels.html">SSC Cashflow and NPV Models</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../Knapsack.html">Knapsack Models</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../CPM.html">Critical Path Model (CPM)</a></li>
+<li class="toctree-l1 current"><a class="reference internal" href="index.html">Planning and Resource Intelligence for Schedule Management</a><ul class="current">
+<li class="toctree-l2"><a class="reference internal" href="rcpsp_overview.html">The Resource-Constrained Project Scheduling Problem</a></li>
+<li class="toctree-l2 current"><a class="current reference internal" href="#">The <code class="docutils literal notranslate"><span class="pre">Pert</span></code> Scheduling Class</a><ul>
+<li class="toctree-l3"><a class="reference internal" href="#cpm-pert-network-analysis">CPM/PERT network analysis</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#construction">Construction</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#modeled-constraints">Modeled constraints</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#cpm-timing-methods">CPM timing methods</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#resource-constrained-scheduling">Resource-constrained scheduling</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#scenario-updates-multi-mode-and-replanning">Scenario updates, multi-mode, and replanning</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#critical-chain-ccpm-buffering">Critical Chain (CCPM) buffering</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#validation-reporting-and-visualization">Validation, reporting, and visualization</a></li>
+</ul>
+</li>
+<li class="toctree-l2"><a class="reference internal" href="priority_rules.html">Priority Rules</a></li>
+</ul>
+</li>
+</ul>
+
+        </div>
+      </div>
+    </nav>
+
+    <section data-toggle="wy-nav-shift" class="wy-nav-content-wrap"><nav class="wy-nav-top" aria-label="Mobile navigation menu" >
+          <i data-toggle="wy-nav-top" class="fa fa-bars"></i>
+          <a href="../../index.html">LOGOS</a>
+      </nav>
+
+      <div class="wy-nav-content">
+        <div class="rst-content">
+          <div role="navigation" aria-label="Page navigation">
+  <ul class="wy-breadcrumbs">
+      <li><a href="../../index.html" class="icon icon-home" aria-label="Home"></a></li>
+          <li class="breadcrumb-item"><a href="index.html">Planning and Resource Intelligence for Schedule Management</a></li>
+      <li class="breadcrumb-item active">The <code class="docutils literal notranslate"><span class="pre">Pert</span></code> Scheduling Class</li>
+      <li class="wy-breadcrumbs-aside">
+            <a href="../../_sources/include/ScheduleManagement/pert.rst.txt" rel="nofollow"> View page source</a>
+      </li>
+  </ul>
+  <hr/>
+</div>
+          <div role="main" class="document" itemscope="itemscope" itemtype="http://schema.org/Article">
+           <div itemprop="articleBody">
+             
+  <section id="the-pert-scheduling-class">
+<span id="sec-pert-class"></span><h1>The <code class="docutils literal notranslate"><span class="pre">Pert</span></code> Scheduling Class<a class="headerlink" href="#the-pert-scheduling-class" title="Link to this heading"></a></h1>
+<p>The <code class="docutils literal notranslate"><span class="pre">Pert</span></code> class is the core scheduling engine of the CPM module. It
+represents a project as a directed acyclic graph of <code class="docutils literal notranslate"><span class="pre">Activity</span></code> objects,
+bounded by a <code class="docutils literal notranslate"><span class="pre">START</span></code> node and an <code class="docutils literal notranslate"><span class="pre">END</span></code> node. The class provides two
+levels of analysis:</p>
+<ul class="simple">
+<li><p><strong>CPM/PERT analysis</strong> of the unconstrained network: early and late start
+and finish times, float, and the critical path.</p></li>
+<li><p><strong>Resource-constrained scheduling.</strong> When resource, equipment, and location
+pools are supplied, it solves the RCPSP (<a class="reference internal" href="rcpsp_overview.html#sec-sm-rcpsp"><span class="std std-ref">The Resource-Constrained Project Scheduling Problem</span></a>) heuristically
+with an event-driven schedule generation scheme.</p></li>
+</ul>
+<p>It also supports Critical Chain Project Management (CCPM) buffering,
+mid-outage replanning, and multi-mode execution. The exact mixed-integer
+formulation in <a class="reference internal" href="../rcpsp.html#sec-rcpsp"><span class="std std-ref">Resource-Constrained Project Scheduling Problem (RCPSP)</span></a> suits small, plain RCPSP instances. The
+<code class="docutils literal notranslate"><span class="pre">Pert</span></code> engine is designed for large, richly constrained schedules, such as
+full nuclear-outage models, for which an exact model is impractical.</p>
+<section id="cpm-pert-network-analysis">
+<h2>CPM/PERT network analysis<a class="headerlink" href="#cpm-pert-network-analysis" title="Link to this heading"></a></h2>
+<p>The Critical Path Method <span class="bibtex-citation" id="id1">[<a class="reference internal" href="../../index.html#id10" title="J. E. Kelley and M. R. Walker. Critical-path planning and scheduling. In Proceedings of the Eastern Joint IRE-AIEE-ACM Computer Conference, 160–173. 1959.">15</a>]</span> and the Program Evaluation
+and Review Technique <span class="bibtex-citation" id="id2">[<a class="reference internal" href="../../index.html#id11" title="D. G. Malcolm, J. H. Roseboom, C. E. Clark, and W. Fazar. Application of a technique for research and development program evaluation. Operations Research, 7(5):646–669, 1959.">16</a>]</span> find the earliest project completion
+time when resource limits are ignored. Activities are first sorted
+topologically. A <em>forward pass</em> then computes the early start and early finish
+times:</p>
+<div class="math notranslate nohighlight" id="equation-include-schedulemanagement-pert-0">
+<span class="eqno">(64)<a class="headerlink" href="#equation-include-schedulemanagement-pert-0" title="Link to this equation"></a></span>\[ES_j = \max_{i \in P_j} \big(EF_i + \ell_{ij}\big), \qquad
+EF_j = ES_j + d_j,\]</div>
+<p>with <span class="math notranslate nohighlight">\(ES_{\text{START}} = 0\)</span>. Here <span class="math notranslate nohighlight">\(\ell_{ij} \ge 0\)</span> is an
+optional finish-to-start lag. The project duration is
+<span class="math notranslate nohighlight">\(T_{cpm} = EF_{\text{END}}\)</span>. A <em>backward pass</em> starts from
+<span class="math notranslate nohighlight">\(LF_{\text{END}} = T_{cpm}\)</span> and computes the late finish and late start
+times:</p>
+<div class="math notranslate nohighlight" id="equation-include-schedulemanagement-pert-1">
+<span class="eqno">(65)<a class="headerlink" href="#equation-include-schedulemanagement-pert-1" title="Link to this equation"></a></span>\[LF_j = \min_{i \in S_j} \big(LS_i - \ell_{ji}\big), \qquad
+LS_j = LF_j - d_j .\]</div>
+<p>The total float <span class="math notranslate nohighlight">\(TF_j = LS_j - ES_j\)</span> is the time by which activity
+<span class="math notranslate nohighlight">\(j\)</span> can be delayed without delaying the project. Activities with zero
+float form the <em>critical path</em>. In LOGOS, these values also account for
+mobilization lead times and for regulatory time windows, which tighten the
+earliest and latest dates. The CPM quantities are the input of many priority
+rules (<a class="reference internal" href="priority_rules.html#sec-priority-rules"><span class="std std-ref">Priority Rules</span></a>). They also provide a lower bound,
+<span class="math notranslate nohighlight">\(T_{cpm}\)</span>, on any resource-feasible makespan.</p>
+</section>
+<section id="construction">
+<h2>Construction<a class="headerlink" href="#construction" title="Link to this heading"></a></h2>
+<p>A <code class="docutils literal notranslate"><span class="pre">Pert</span></code> object can be built in two ways.</p>
+<p><strong>1. From an</strong> <code class="docutils literal notranslate"><span class="pre">OutageData</span></code> <strong>object (recommended).</strong>
+When an <code class="docutils literal notranslate"><span class="pre">OutageData</span></code> instance is supplied, the activity graph and all
+resource, equipment, location, consumable, and system-state pools are built
+automatically from the planning data. The data is typically loaded from a JSON
+file that follows <code class="docutils literal notranslate"><span class="pre">outage_schema.json</span></code>. This is the path used for full
+nuclear-outage models.</p>
+<p><strong>2. From a manual</strong> <code class="docutils literal notranslate"><span class="pre">graph</span></code> <strong>dictionary.</strong>
+For simple CPM-only problems, the graph can be provided directly as a
+dictionary that maps each <code class="docutils literal notranslate"><span class="pre">Activity</span></code> to the list of its successor
+activities.</p>
+<p>The constructor accepts the following parameters:</p>
+<ul class="simple">
+<li><p><strong>graph</strong> (dictionary, optional): mapping of the form
+<code class="docutils literal notranslate"><span class="pre">{Activity:</span> <span class="pre">[Activity,</span> <span class="pre">...]}</span></code> that gives the successors of each activity.
+Provide this for manual construction.</p></li>
+<li><p><strong>outage_data</strong> (<code class="docutils literal notranslate"><span class="pre">OutageData</span></code>, optional): object that contains all
+planning data. When it is supplied, the graph is built automatically from
+its tasks.</p></li>
+<li><p><strong>priorities</strong> (dictionary, optional): mapping from activity names to
+external priority values. These values order the candidates during
+resource-constrained scheduling.</p></li>
+<li><p><strong>seed</strong> (integer, optional): random seed for reproducibility
+(<strong>default</strong>: <code class="docutils literal notranslate"><span class="pre">2506178</span></code>).</p></li>
+</ul>
+<p>Either <code class="docutils literal notranslate"><span class="pre">graph</span></code> or <code class="docutils literal notranslate"><span class="pre">outage_data</span></code> must be provided. The class method
+<code class="docutils literal notranslate"><span class="pre">Pert.from_json_file(filepath,</span> <span class="pre">schema_path,</span> <span class="pre">priorities=None,</span> <span class="pre">seed=2506178)</span></code>
+validates a JSON outage definition against the schema, builds the
+<code class="docutils literal notranslate"><span class="pre">OutageData</span></code> object, and returns the corresponding <code class="docutils literal notranslate"><span class="pre">Pert</span></code> instance.</p>
+<p>Example: manual graph construction</p>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">from</span><span class="w"> </span><span class="nn">LOGOS.src.CPM</span><span class="w"> </span><span class="kn">import</span> <span class="n">Pert</span><span class="p">,</span> <span class="n">Activity</span>
+
+<span class="n">start</span> <span class="o">=</span> <span class="n">Activity</span><span class="p">(</span><span class="s2">"start"</span><span class="p">,</span> <span class="mi">10</span><span class="p">)</span>
+<span class="n">b</span>     <span class="o">=</span> <span class="n">Activity</span><span class="p">(</span><span class="s2">"b"</span><span class="p">,</span>     <span class="mi">20</span><span class="p">)</span>
+<span class="n">c</span>     <span class="o">=</span> <span class="n">Activity</span><span class="p">(</span><span class="s2">"c"</span><span class="p">,</span>      <span class="mi">5</span><span class="p">)</span>
+<span class="n">end</span>   <span class="o">=</span> <span class="n">Activity</span><span class="p">(</span><span class="s2">"end"</span><span class="p">,</span>   <span class="mi">20</span><span class="p">)</span>
+
+<span class="n">graph</span> <span class="o">=</span> <span class="p">{</span><span class="n">start</span><span class="p">:</span> <span class="p">[</span><span class="n">b</span><span class="p">],</span>
+         <span class="n">b</span>    <span class="p">:</span> <span class="p">[</span><span class="n">c</span><span class="p">],</span>
+         <span class="n">c</span>    <span class="p">:</span> <span class="p">[</span><span class="n">end</span><span class="p">],</span>
+         <span class="n">end</span>  <span class="p">:</span> <span class="p">[]}</span>
+
+<span class="n">schedule</span> <span class="o">=</span> <span class="n">Pert</span><span class="p">(</span><span class="n">graph</span><span class="o">=</span><span class="n">graph</span><span class="p">)</span>
+<span class="nb">print</span><span class="p">(</span><span class="n">schedule</span><span class="o">.</span><span class="n">getProjectDuration</span><span class="p">())</span>
+<span class="nb">print</span><span class="p">(</span><span class="n">schedule</span><span class="o">.</span><span class="n">getCriticalPathSymbolic</span><span class="p">())</span>
+</pre></div>
+</div>
+<p>Example: construction from a JSON outage definition</p>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">from</span><span class="w"> </span><span class="nn">LOGOS.src.CPM</span><span class="w"> </span><span class="kn">import</span> <span class="n">Pert</span>
+
+<span class="n">schedule</span> <span class="o">=</span> <span class="n">Pert</span><span class="o">.</span><span class="n">from_json_file</span><span class="p">(</span><span class="s2">"example_10.json"</span><span class="p">,</span>
+                               <span class="n">schema_path</span><span class="o">=</span><span class="s2">"outage_schema.json"</span><span class="p">)</span>
+<span class="n">schedule</span><span class="o">.</span><span class="n">generateInfo</span><span class="p">()</span>
+<span class="n">result</span> <span class="o">=</span> <span class="n">schedule</span><span class="o">.</span><span class="n">calculateScheduleWithResources</span><span class="p">(</span><span class="n">priority_rule</span><span class="o">=</span><span class="s2">"lf"</span><span class="p">)</span>
+<span class="nb">print</span><span class="p">(</span><span class="n">result</span><span class="p">[</span><span class="s2">"scheduled_duration"</span><span class="p">],</span> <span class="n">result</span><span class="p">[</span><span class="s2">"cpm_duration"</span><span class="p">])</span>
+</pre></div>
+</div>
+</section>
+<section id="modeled-constraints">
+<h2>Modeled constraints<a class="headerlink" href="#modeled-constraints" title="Link to this heading"></a></h2>
+<p>When it is constructed from an <code class="docutils literal notranslate"><span class="pre">OutageData</span></code> object, the <code class="docutils literal notranslate"><span class="pre">Pert</span></code> scheduler
+honors the following constraints. Each one is optional and is activated by the
+corresponding fields in the JSON task definitions.</p>
+<ul class="simple">
+<li><p><strong>Precedence</strong> with optional finish-to-start <strong>lags</strong> between activities.</p></li>
+<li><p><strong>Renewable crews</strong> organized by skill type, with <strong>skill substitution</strong>:
+qualified alternative skills can cover a shortfall in one skill.</p></li>
+<li><p><strong>Equipment</strong> requirements, including <strong>zone-locked</strong> equipment that can
+only be used within a specific location.</p></li>
+<li><p><strong>Locations and zones</strong>, including multi-zone activities that must occupy
+several zones at the same time.</p></li>
+<li><p><strong>Consumables</strong>, which are permanently depleted when an activity starts,
+with optional mid-outage restock deliveries.</p></li>
+<li><p><strong>Plant system states</strong> (isolation locks): activities that require
+conflicting states of the same system are serialized.</p></li>
+<li><p><strong>Radiation dose budgets</strong>, tracked per worker-hour against a global limit.</p></li>
+<li><p><strong>Regulatory time windows</strong> (earliest start and latest finish) per activity.</p></li>
+<li><p><strong>Shift calendars</strong>, which restrict when work can be performed.</p></li>
+<li><p><strong>Mobilization lead times</strong> for activities that need advance preparation.</p></li>
+<li><p><strong>Hold points</strong>: the tasks they block cannot start until the hold point
+completes.</p></li>
+<li><p><strong>Multi-mode execution</strong> (MRCPSP): alternative duration and resource
+profiles per activity, selected through <code class="docutils literal notranslate"><span class="pre">set_modes</span></code>.</p></li>
+<li><p><strong>WBS priority roll-up</strong>: when any member of a work-breakdown package
+becomes critical, every member of the package gets elevated priority.</p></li>
+</ul>
+</section>
+<section id="cpm-timing-methods">
+<h2>CPM timing methods<a class="headerlink" href="#cpm-timing-methods" title="Link to this heading"></a></h2>
+<p>The following methods compute and return the unconstrained CPM/PERT
+quantities:</p>
+<ul class="simple">
+<li><p><strong>generateInfo()</strong>: run the forward and backward passes. This computes the
+early start, early finish, late start, late finish, and float of every
+activity, together with the static metrics used by the priority rules.</p></li>
+<li><p><strong>getProjectDuration()</strong>: return the unconstrained (critical-path) project
+duration <span class="math notranslate nohighlight">\(T_{cpm}\)</span> in hours.</p></li>
+<li><p><strong>getCriticalPath()</strong> / <strong>getCriticalPathSymbolic()</strong>: return the critical
+path(s) as <code class="docutils literal notranslate"><span class="pre">Activity</span></code> objects or as activity-name strings.</p></li>
+<li><p><strong>getCriticalPathWithLength()</strong>: return the critical path as a dictionary
+that includes the duration of each activity.</p></li>
+<li><p><strong>returnScheduleEndTime()</strong>: return the absolute end time of the schedule.</p></li>
+</ul>
+</section>
+<section id="resource-constrained-scheduling">
+<h2>Resource-constrained scheduling<a class="headerlink" href="#resource-constrained-scheduling" title="Link to this heading"></a></h2>
+<p>Once the resource, equipment, and location pools are populated, the schedule
+can be solved as an RCPSP:</p>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="n">result</span> <span class="o">=</span> <span class="n">schedule</span><span class="o">.</span><span class="n">calculateScheduleWithResources</span><span class="p">(</span>
+    <span class="n">sgs</span><span class="o">=</span><span class="s2">"max_use_res_ranked"</span><span class="p">,</span> <span class="n">priority_rule</span><span class="o">=</span><span class="s2">"lf"</span><span class="p">)</span>
+</pre></div>
+</div>
+<p><code class="docutils literal notranslate"><span class="pre">calculateScheduleWithResources</span></code> implements a parallel, event-driven
+schedule generation scheme. Time advances only to the next meaningful event,
+such as an activity completion, an availability-period boundary, or the early
+start of a waiting activity, rather than hour by hour. At each event, the
+eligible activities are ranked by a priority value and started while the
+resources allow. The method accepts the following parameters:</p>
+<ul class="simple">
+<li><p><strong>sgs</strong> (string): the candidate-selection strategy used at each event
+(<strong>default</strong>: <code class="docutils literal notranslate"><span class="pre">max_use_res_ranked</span></code>).</p></li>
+<li><p><strong>max_time_hours</strong> (float, optional): safety cutoff, in hours from the start
+time. By default it is a multiple of the CPM duration. If no further event
+can occur before the cutoff, the run is reported as deadlocked.</p></li>
+<li><p><strong>priority_rule</strong> (string, optional): the priority rule that ranks the
+candidates, for example <code class="docutils literal notranslate"><span class="pre">lf</span></code>, <code class="docutils literal notranslate"><span class="pre">lrpw</span></code>, <code class="docutils literal notranslate"><span class="pre">wcs</span></code>, or
+<code class="docutils literal notranslate"><span class="pre">hybrid:lrpw+scrr</span></code>. See <a class="reference internal" href="priority_rules.html#sec-priority-rules"><span class="std std-ref">Priority Rules</span></a> for all rules.</p></li>
+</ul>
+<p>The priority values are chosen as follows. If external priorities are set
+(through the constructor, <code class="docutils literal notranslate"><span class="pre">set_priorities</span></code>, or RAVEN), they are used.
+Otherwise, if <code class="docutils literal notranslate"><span class="pre">priority_rule</span></code> is given, that rule is used. Otherwise the
+float-based default <code class="docutils literal notranslate"><span class="pre">TF_based</span></code> is used.</p>
+<p>Allowed values for the <code class="docutils literal notranslate"><span class="pre">sgs</span></code> parameter are:</p>
+<ul class="simple">
+<li><p><strong>first</strong>: try the candidates in priority order and start the single
+highest-priority activity that is resource-feasible.</p></li>
+<li><p><strong>max_use_res_ranked</strong>: rank the candidates by priority and start as many of
+the highest-ranked activities as the available resources allow.</p></li>
+<li><p><strong>max_use_res_shuffled</strong>: as above, but with the candidates in a randomly
+shuffled order.</p></li>
+<li><p><strong>md_knapsack</strong>: select the set of activities to start by solving a
+multi-dimensional knapsack problem over the currently available resources.</p></li>
+<li><p><strong>look_ahead</strong>: rank the candidates by their immediate value plus a
+discounted estimate of the future opportunities they unlock within a finite
+horizon.</p></li>
+</ul>
+<p>The method returns a dictionary with the following keys:</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">scheduled_duration</span></code>: hours from the start to the end of the last
+activity;</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">cpm_duration</span></code>: the unconstrained CPM duration;</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">delay_hours</span></code>: the total accumulated resource-wait delay;</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">n_activities</span></code> and <code class="docutils literal notranslate"><span class="pre">n_completed</span></code>;</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">iterations</span></code>: the number of event-loop steps.</p></li>
+</ul>
+<p>The companion method
+<code class="docutils literal notranslate"><span class="pre">calculateSerialScheduleWithResources(priority_rule='lf',</span> <span class="pre">max_time_hours=None)</span></code>
+implements the serial SGS. It ranks all activities once and schedules each one
+at its earliest feasible time, in that order.</p>
+</section>
+<section id="scenario-updates-multi-mode-and-replanning">
+<h2>Scenario updates, multi-mode, and replanning<a class="headerlink" href="#scenario-updates-multi-mode-and-replanning" title="Link to this heading"></a></h2>
+<ul class="simple">
+<li><p><strong>set_durations(new_durations)</strong>: update the activity durations (for
+example, from a RAVEN sample) and recompute all CPM values.</p></li>
+<li><p><strong>set_modes(mode_assignments)</strong>: apply named execution modes to activities
+and recompute all CPM values.</p></li>
+<li><p><strong>set_priorities(priorities)</strong>: update the external priority map used to
+order the candidates.</p></li>
+<li><p><strong>replan(current_time_hours, …)</strong>: replan the rest of the schedule from a
+mid-outage snapshot. Completed and in-progress work is frozen and the
+remaining activities are rescheduled.</p></li>
+<li><p><strong>clone_for_analysis()</strong>: return an independent copy of the <code class="docutils literal notranslate"><span class="pre">Pert</span></code>
+object for what-if analysis that leaves the original unchanged.</p></li>
+</ul>
+</section>
+<section id="critical-chain-ccpm-buffering">
+<h2>Critical Chain (CCPM) buffering<a class="headerlink" href="#critical-chain-ccpm-buffering" title="Link to this heading"></a></h2>
+<p>Critical Chain Project Management <span class="bibtex-citation" id="id3">[<a class="reference internal" href="../../index.html#id12" title="E. M. Goldratt. Critical Chain. North River Press, Great Barrington, MA, 1997.">17</a>]</span> protects the
+resource-constrained chain with time buffers:</p>
+<ul class="simple">
+<li><p><strong>insert_project_buffer(…)</strong>: insert a project buffer at the end of the
+resource-constrained chain.</p></li>
+<li><p><strong>insert_feeding_buffers(…)</strong>: insert feeding buffers where non-critical
+paths merge into the constrained chain.</p></li>
+<li><p><strong>get_buffer_status()</strong>: report how much of each buffer has been consumed.</p></li>
+</ul>
+</section>
+<section id="validation-reporting-and-visualization">
+<h2>Validation, reporting, and visualization<a class="headerlink" href="#validation-reporting-and-visualization" title="Link to this heading"></a></h2>
+<ul class="simple">
+<li><p><strong>validate_schedule()</strong>: run post-schedule feasibility checks and return a
+<code class="docutils literal notranslate"><span class="pre">ValidationResult</span></code>. The checks cover precedence, resources, equipment,
+zones, consumables, dose, system states, time windows, shift calendars, and
+hold points.</p></li>
+<li><p><strong>check_dependency_violations()</strong>: check whether the computed schedule
+violates any precedence constraint.</p></li>
+<li><p><strong>explain_idle_on_chain()</strong> / <strong>explain_idle_on_chain_detailed()</strong>: for each
+activity on the constrained chain, explain why it waited.</p></li>
+<li><p><strong>get_schedule_dataframe()</strong>: return the schedule as a pandas
+<code class="docutils literal notranslate"><span class="pre">DataFrame</span></code>.</p></li>
+<li><p><strong>export_schedule_to_csv(…)</strong> / <strong>print_summary()</strong>: export or print the
+computed schedule.</p></li>
+<li><p><strong>plot_activity_dag(…)</strong>: render the activity network as a DAG with
+detailed tooltips.</p></li>
+</ul>
+<p>The module also provides the plotting functions <code class="docutils literal notranslate"><span class="pre">plot_gantt_chart(pert,</span>
+<span class="pre">...)</span></code>, <code class="docutils literal notranslate"><span class="pre">plot_resource_utilization(pert,</span> <span class="pre">resource_type,</span> <span class="pre">...)</span></code>,
+<code class="docutils literal notranslate"><span class="pre">plot_location_utilization(pert,</span> <span class="pre">location_id,</span> <span class="pre">...)</span></code>, and
+<code class="docutils literal notranslate"><span class="pre">plot_equipment_utilization(pert,</span> <span class="pre">equipment_id,</span> <span class="pre">...)</span></code>. They write
+interactive Plotly HTML files. The Gantt chart colors activities by
+criticality.</p>
+<div class="admonition note">
+<p class="admonition-title">Note</p>
+<p>The <code class="docutils literal notranslate"><span class="pre">Pert</span></code> class works both standalone and inside a RAVEN workflow,
+through the <code class="docutils literal notranslate"><span class="pre">BaseCPMmodel</span></code> external model. See <a class="reference internal" href="../CPM.html#sec-cpm"><span class="std std-ref">Critical Path Model (CPM)</span></a> for the
+RAVEN input format and <a class="reference internal" href="../rcpsp.html#sec-rcpsp"><span class="std std-ref">Resource-Constrained Project Scheduling Problem (RCPSP)</span></a> for the exact mathematical
+formulation of the RCPSP.</p>
+</div>
+</section>
+</section>
+
+
+           </div>
+          </div>
+          <footer><div class="rst-footer-buttons" role="navigation" aria-label="Footer">
+        <a href="rcpsp_overview.html" class="btn btn-neutral float-left" title="The Resource-Constrained Project Scheduling Problem" accesskey="p" rel="prev"><span class="fa fa-arrow-circle-left" aria-hidden="true"></span> Previous</a>
+        <a href="priority_rules.html" class="btn btn-neutral float-right" title="Priority Rules" accesskey="n" rel="next">Next <span class="fa fa-arrow-circle-right" aria-hidden="true"></span></a>
+    </div>
+
+  <hr/>
+
+  <div role="contentinfo">
+    <p>&#169; Copyright Copyright 2020, Battelle Energy Alliance, LLC ALL RIGHTS RESERVED.</p>
+  </div>
+
+  Built with <a href="https://www.sphinx-doc.org/">Sphinx</a> using a
+    <a href="https://github.com/readthedocs/sphinx_rtd_theme">theme</a>
+    provided by <a href="https://readthedocs.org">Read the Docs</a>.
+   
+
+</footer>
+        </div>
+      </div>
+    </section>
+  </div>
+  <script>
+      jQuery(function () {
+          SphinxRtdTheme.Navigation.enable(true);
+      });
+  </script> 
+
+</body>
+</html>

@@ -1,0 +1,793 @@
+
+
+<!DOCTYPE html>
+<html class="writer-html5" lang="en" data-content_root="../../">
+<head>
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Priority Rules &mdash; LOGOS 1.0.0 documentation</title>
+      <link rel="stylesheet" type="text/css" href="../../_static/pygments.css?v=b86133f3" />
+      <link rel="stylesheet" type="text/css" href="../../_static/css/theme.css?v=9edc463e" />
+      <link rel="stylesheet" type="text/css" href="../../_static/copybutton.css?v=76b2166b" />
+
+  
+      <script src="../../_static/jquery.js?v=5d32c60e"></script>
+      <script src="../../_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
+      <script src="../../_static/documentation_options.js?v=8d563738"></script>
+      <script src="../../_static/doctools.js?v=9bcbadda"></script>
+      <script src="../../_static/sphinx_highlight.js?v=dc90522c"></script>
+      <script src="../../_static/clipboard.min.js?v=a7894cd8"></script>
+      <script src="../../_static/copybutton.js?v=f281be69"></script>
+      <script crossorigin="anonymous" integrity="sha256-Ae2Vz/4ePdIu6ZyI/5ZGsYnb+m0JlOmKPjt6XZ9JJkA=" src="https://cdnjs.cloudflare.com/ajax/libs/require.js/2.3.4/require.min.js"></script>
+      <script>window.MathJax = {"tex": {"inlineMath": [["$", "$"], ["\\(", "\\)"]], "processEscapes": true, "tags": "ams", "tagSide": "right", "tagIndent": "0.8em"}, "options": {"ignoreHtmlClass": "tex2jax_ignore|mathjax_ignore|document", "processHtmlClass": "tex2jax_process|mathjax_process|math|output_area"}}</script>
+      <script defer="defer" src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+    <script src="../../_static/js/theme.js"></script>
+    <link rel="index" title="Index" href="../../genindex.html" />
+    <link rel="search" title="Search" href="../../search.html" />
+    <link rel="prev" title="The Pert Scheduling Class" href="pert.html" /> 
+</head>
+
+<body class="wy-body-for-nav"> 
+  <div class="wy-grid-for-nav">
+    <nav data-toggle="wy-nav-shift" class="wy-nav-side">
+      <div class="wy-side-scroll">
+        <div class="wy-side-nav-search" >
+
+          
+          
+          <a href="../../index.html" class="icon icon-home">
+            LOGOS
+          </a>
+<div role="search">
+  <form id="rtd-search-form" class="wy-form" action="../../search.html" method="get">
+    <input type="text" name="q" placeholder="Search docs" aria-label="Search docs" />
+    <input type="hidden" name="check_keywords" value="yes" />
+    <input type="hidden" name="area" value="default" />
+  </form>
+</div>
+        </div><div class="wy-menu wy-menu-vertical" data-spy="affix" role="navigation" aria-label="Navigation menu">
+              <p class="caption" role="heading"><span class="caption-text">Contents:</span></p>
+<ul class="current">
+<li class="toctree-l1"><a class="reference internal" href="../../Introduction.html">Introduction</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../ModelingComponents.html">Overview of Capital Budgeting Modeling Components</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../DeterministicCapitalBudgeting.html">Deterministic Capital Budgeting</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../StochasticCapitalBudgeting.html">Prioritizing Project Selection to Hedge Against Uncertainty</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../DRO.html">Distributionally Robust Optimization</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../CVaR.html">Risk-Based Stochastic Capital Budgeting using Conditional Value-at-Risk</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../rcpsp.html">Resource-Constrained Project Scheduling Problem (RCPSP)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../rcpsp.html#the-pert-class">The <code class="docutils literal notranslate"><span class="pre">Pert</span></code> Class</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../PluginForRavenCode.html">Plugin for the RAVEN Code</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../CashflowAndNPVModels.html">SSC Cashflow and NPV Models</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../Knapsack.html">Knapsack Models</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../CPM.html">Critical Path Model (CPM)</a></li>
+<li class="toctree-l1 current"><a class="reference internal" href="index.html">Planning and Resource Intelligence for Schedule Management</a><ul class="current">
+<li class="toctree-l2"><a class="reference internal" href="rcpsp_overview.html">The Resource-Constrained Project Scheduling Problem</a></li>
+<li class="toctree-l2"><a class="reference internal" href="pert.html">The <code class="docutils literal notranslate"><span class="pre">Pert</span></code> Scheduling Class</a></li>
+<li class="toctree-l2 current"><a class="current reference internal" href="#">Priority Rules</a><ul>
+<li class="toctree-l3"><a class="reference internal" href="#notation">Notation</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#using-priority-rules">Using priority rules</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#activity-information-rules">Activity-information rules</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#network-information-rules">Network-information rules</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#resource-information-rules">Resource-information rules</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#scheduling-information-rules">Scheduling-information rules</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#dynamic-rules">Dynamic rules</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#learned-rules">Learned rules</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#hybrid-rules">Hybrid rules</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#choosing-a-rule">Choosing a rule</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#quick-reference">Quick reference</a></li>
+</ul>
+</li>
+</ul>
+</li>
+</ul>
+
+        </div>
+      </div>
+    </nav>
+
+    <section data-toggle="wy-nav-shift" class="wy-nav-content-wrap"><nav class="wy-nav-top" aria-label="Mobile navigation menu" >
+          <i data-toggle="wy-nav-top" class="fa fa-bars"></i>
+          <a href="../../index.html">LOGOS</a>
+      </nav>
+
+      <div class="wy-nav-content">
+        <div class="rst-content">
+          <div role="navigation" aria-label="Page navigation">
+  <ul class="wy-breadcrumbs">
+      <li><a href="../../index.html" class="icon icon-home" aria-label="Home"></a></li>
+          <li class="breadcrumb-item"><a href="index.html">Planning and Resource Intelligence for Schedule Management</a></li>
+      <li class="breadcrumb-item active">Priority Rules</li>
+      <li class="wy-breadcrumbs-aside">
+            <a href="../../_sources/include/ScheduleManagement/priority_rules.rst.txt" rel="nofollow"> View page source</a>
+      </li>
+  </ul>
+  <hr/>
+</div>
+          <div role="main" class="document" itemscope="itemscope" itemtype="http://schema.org/Article">
+           <div itemprop="articleBody">
+             
+  <section id="priority-rules">
+<span id="sec-priority-rules"></span><h1>Priority Rules<a class="headerlink" href="#priority-rules" title="Link to this heading"></a></h1>
+<p>A priority rule assigns a value <span class="math notranslate nohighlight">\(v(j)\)</span> to every activity <span class="math notranslate nohighlight">\(j\)</span> that
+is eligible for scheduling. A schedule generation scheme then uses these values
+to decide which activity gets resources first
+<span class="bibtex-citation" id="id1">[<a class="reference internal" href="../../index.html#id15" title="R. Kolisch and S. Hartmann. Heuristic algorithms for the resource-constrained project scheduling problem: classification and computational analysis. In J. W\c eglarz, editor, Project Scheduling: Recent Models, Algorithms and Applications, pages 147–178. Kluwer Academic Publishers, Boston, 1999.">9</a>, <a class="reference internal" href="../../index.html#id13" title="R. Kolisch. Efficient priority rules for the resource-constrained project scheduling problem. Journal of Operations Management, 14(3):179–192, 1996.">13</a>]</span>. Priority rules are fast and
+deterministic, and they are easy to explain to planners. For these reasons they
+are the standard single-pass heuristics for the RCPSP. They also provide the
+initial solutions for the metaheuristics in LOGOS.</p>
+<p>Each rule states whether the activity with the <strong>minimum</strong> (min) or the
+<strong>maximum</strong> (max) value is chosen first. The rules are classified as follows:</p>
+<ul class="simple">
+<li><p><strong>Static</strong> rules depend only on the project data and the CPM analysis. They
+are computed once by <code class="docutils literal notranslate"><span class="pre">Pert.generateInfo()</span></code>.</p></li>
+<li><p><strong>Dynamic</strong> rules depend on the partial schedule, for example on the finish
+times of the scheduled predecessors or on the remaining resource capacity.
+They are recomputed at every decision time <span class="math notranslate nohighlight">\(t\)</span>.</p></li>
+</ul>
+<p>Following <span class="bibtex-citation" id="id2">[<a class="reference internal" href="../../index.html#id18" title="R. Nekoueian, T. Servranckx, and M. Vanhoucke. Constructive heuristics for selecting and scheduling alternative subgraphs in resource-constrained projects. Computers &amp; Industrial Engineering, 182:109399, 2023. doi:10.1016/j.cie.2023.109399.">18</a>]</span>, the rules below are grouped by the
+information they use: activity information, network information, resource
+information, and scheduling (CPM) information. Dynamic rules, learned rules,
+and hybrid combinations are described after these groups. The number in
+parentheses after a rule name (for example, “N23 #2”) is the rule’s ID in
+Table 4 of <span class="bibtex-citation" id="id3">[<a class="reference internal" href="../../index.html#id18" title="R. Nekoueian, T. Servranckx, and M. Vanhoucke. Constructive heuristics for selecting and scheduling alternative subgraphs in resource-constrained projects. Computers &amp; Industrial Engineering, 182:109399, 2023. doi:10.1016/j.cie.2023.109399.">18</a>]</span>.</p>
+<section id="notation">
+<h2>Notation<a class="headerlink" href="#notation" title="Link to this heading"></a></h2>
+<p>In addition to the symbols in <a class="reference internal" href="rcpsp_overview.html#sec-sm-rcpsp"><span class="std std-ref">The Resource-Constrained Project Scheduling Problem</span></a>, the rules use the
+following notation.</p>
+<table class="docutils align-default">
+<colgroup>
+<col style="width: 25.0%" />
+<col style="width: 75.0%" />
+</colgroup>
+<thead>
+<tr class="row-odd"><th class="head"><p>Symbol</p></th>
+<th class="head"><p>Meaning</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><span class="math notranslate nohighlight">\(t\)</span></p></td>
+<td><p>current decision time of the scheduler</p></td>
+</tr>
+<tr class="row-odd"><td><p><span class="math notranslate nohighlight">\(D_t\)</span></p></td>
+<td><p>decision set: the activities that are eligible at time <span class="math notranslate nohighlight">\(t\)</span></p></td>
+</tr>
+<tr class="row-even"><td><p><span class="math notranslate nohighlight">\(\tilde a_k(t)\)</span></p></td>
+<td><p>remaining capacity of resource <span class="math notranslate nohighlight">\(k\)</span> at time <span class="math notranslate nohighlight">\(t\)</span></p></td>
+</tr>
+<tr class="row-odd"><td><p><span class="math notranslate nohighlight">\(u_{jk} = r_{jk}/a_k\)</span></p></td>
+<td><p>normalized demand of <span class="math notranslate nohighlight">\(j\)</span> on <span class="math notranslate nohighlight">\(k\)</span> (equal to 1 for an
+occupied location zone)</p></td>
+</tr>
+<tr class="row-even"><td><p><span class="math notranslate nohighlight">\(W_j = d_j \sum_{k} r_{jk}\)</span></p></td>
+<td><p>work content of activity <span class="math notranslate nohighlight">\(j\)</span></p></td>
+</tr>
+<tr class="row-odd"><td><p><span class="math notranslate nohighlight">\(Level_j\)</span></p></td>
+<td><p>number of activities on the longest path from <span class="math notranslate nohighlight">\(j\)</span> to the end of
+the project: <span class="math notranslate nohighlight">\(Level_j = 1 + \max_{i \in S_j} Level_i\)</span>, with
+<span class="math notranslate nohighlight">\(Level = 1\)</span> for the last activity</p></td>
+</tr>
+<tr class="row-even"><td><p><span class="math notranslate nohighlight">\(E(i, j)\)</span></p></td>
+<td><p>earliest precedence- and resource-feasible start of <span class="math notranslate nohighlight">\(i\)</span> if
+<span class="math notranslate nohighlight">\(j\)</span> starts at <span class="math notranslate nohighlight">\(t\)</span></p></td>
+</tr>
+<tr class="row-odd"><td><p><span class="math notranslate nohighlight">\(F_i\)</span></p></td>
+<td><p>actual (scheduled) finish time of activity <span class="math notranslate nohighlight">\(i\)</span></p></td>
+</tr>
+</tbody>
+</table>
+<p>In LOGOS, the resource set <span class="math notranslate nohighlight">\(K\)</span> contains three kinds of resources: crew
+skills, for which <span class="math notranslate nohighlight">\(r_{jk}\)</span> is the crew count; equipment items, for which
+<span class="math notranslate nohighlight">\(r_{jk}\)</span> is the quantity needed; and location zones, for which
+<span class="math notranslate nohighlight">\(r_{jk} = 1\)</span> for each occupied zone.</p>
+</section>
+<section id="using-priority-rules">
+<h2>Using priority rules<a class="headerlink" href="#using-priority-rules" title="Link to this heading"></a></h2>
+<p>A rule is selected by its key, passed as the <code class="docutils literal notranslate"><span class="pre">priority_rule</span></code> argument of the
+scheduler:</p>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">from</span><span class="w"> </span><span class="nn">LOGOS.src.CPM</span><span class="w"> </span><span class="kn">import</span> <span class="n">Pert</span>
+
+<span class="n">pert</span> <span class="o">=</span> <span class="n">Pert</span><span class="o">.</span><span class="n">from_json_file</span><span class="p">(</span><span class="s2">"example_10.json"</span><span class="p">,</span>
+                           <span class="n">schema_path</span><span class="o">=</span><span class="s2">"outage_schema.json"</span><span class="p">)</span>
+<span class="n">pert</span><span class="o">.</span><span class="n">generateInfo</span><span class="p">()</span>                          <span class="c1"># CPM values and static metrics</span>
+
+<span class="c1"># Parallel (event-driven) SGS</span>
+<span class="n">result</span> <span class="o">=</span> <span class="n">pert</span><span class="o">.</span><span class="n">calculateScheduleWithResources</span><span class="p">(</span><span class="n">priority_rule</span><span class="o">=</span><span class="s2">"lrpw"</span><span class="p">)</span>
+<span class="nb">print</span><span class="p">(</span><span class="n">result</span><span class="p">[</span><span class="s2">"scheduled_duration"</span><span class="p">])</span>
+
+<span class="c1"># Serial SGS</span>
+<span class="n">result</span> <span class="o">=</span> <span class="n">pert</span><span class="o">.</span><span class="n">calculateSerialScheduleWithResources</span><span class="p">(</span><span class="n">priority_rule</span><span class="o">=</span><span class="s2">"lf"</span><span class="p">)</span>
+
+<span class="c1"># Hybrid rule (see below)</span>
+<span class="n">result</span> <span class="o">=</span> <span class="n">pert</span><span class="o">.</span><span class="n">calculateScheduleWithResources</span><span class="p">(</span><span class="n">priority_rule</span><span class="o">=</span><span class="s2">"hybrid:lrpw+scrr"</span><span class="p">)</span>
+</pre></div>
+</div>
+<p>Keys are case-insensitive. The scheduler applies a rule as follows:</p>
+<ol class="arabic simple">
+<li><p>At each decision time <span class="math notranslate nohighlight">\(t\)</span>, the scheduler computes <span class="math notranslate nohighlight">\(v(j)\)</span> for
+every activity in <span class="math notranslate nohighlight">\(D_t\)</span>.</p></li>
+<li><p>The activities are sorted by <span class="math notranslate nohighlight">\(v(j)\)</span> in the rule’s direction. For
+static rules, ties are broken by the learned rule <code class="docutils literal notranslate"><span class="pre">mehh_8000_b</span></code>. For
+dynamic and hybrid rules, ties are broken by <code class="docutils literal notranslate"><span class="pre">lf</span></code>.</p></li>
+<li><p>Any order that would violate precedence is repaired, so that predecessors
+always come before their successors.</p></li>
+<li><p>The activities are started in this order while crews, equipment, and
+locations allow.</p></li>
+</ol>
+<p><strong>Parallel and serial schemes.</strong> In the parallel scheme
+(<code class="docutils literal notranslate"><span class="pre">calculateScheduleWithResources</span></code>), dynamic rules are evaluated at every
+event time and so react to the actual progress of the schedule. In the
+serial scheme (<code class="docutils literal notranslate"><span class="pre">calculateSerialScheduleWithResources</span></code>), all activities are
+ranked once, at <span class="math notranslate nohighlight">\(t = 0\)</span>, before anything is scheduled. Dynamic rules
+therefore reduce to their static counterparts there: ESTD becomes EST, EFTD
+becomes EFT, MSLD becomes MSLK, and DRC/DRS are measured against the full
+capacity. Use the parallel scheme to get the intended behavior of the dynamic
+rules.</p>
+<p><strong>Other ways to set priorities.</strong> Two assignment modes produce priority values
+without using a ranking rule:</p>
+<ul>
+<li><p><code class="docutils literal notranslate"><span class="pre">TF_based</span></code> (the default when neither external priorities nor a rule are
+given) uses a sigmoid of the total float:</p>
+<div class="math notranslate nohighlight" id="equation-include-schedulemanagement-priority-rules-0">
+<span class="eqno">(66)<a class="headerlink" href="#equation-include-schedulemanagement-priority-rules-0" title="Link to this equation"></a></span>\[v(j) = 1 - \frac{1}{1 + \exp\!\big(\theta - \min(TF_j,\, TF^{WBS}_j)\big)},
+\qquad \theta = \max(5,\ 0.01\,T_{cpm}).\]</div>
+<p><span class="math notranslate nohighlight">\(TF^{WBS}_j\)</span> is the aggregate float of the work-breakdown package that
+contains <span class="math notranslate nohighlight">\(j\)</span>. Because the smaller of the two floats is used, a package
+with any critical member is prioritized as a whole. A higher value is
+scheduled first.</p>
+</li>
+<li><p><code class="docutils literal notranslate"><span class="pre">external</span></code> priorities are supplied by the user, by RAVEN (through
+<code class="docutils literal notranslate"><span class="pre">&lt;map</span> <span class="pre">attr='priority'&gt;</span></code>, see <a class="reference internal" href="../CPM.html#sec-cpm"><span class="std std-ref">Critical Path Model (CPM)</span></a>), or by a metaheuristic,
+through the <code class="docutils literal notranslate"><span class="pre">priorities</span></code> constructor argument or <code class="docutils literal notranslate"><span class="pre">set_priorities</span></code>. When
+external priorities are set, they take precedence over <code class="docutils literal notranslate"><span class="pre">priority_rule</span></code>.
+Activities without a value get 0.5.</p></li>
+</ul>
+</section>
+<section id="activity-information-rules">
+<h2>Activity-information rules<a class="headerlink" href="#activity-information-rules" title="Link to this heading"></a></h2>
+<p>These rules use only the attributes of the activity itself.</p>
+<p><strong>SPT: Shortest Processing Time</strong> (N23 #2). Key <code class="docutils literal notranslate"><span class="pre">duration</span></code>, min.</p>
+<div class="math notranslate nohighlight" id="equation-include-schedulemanagement-priority-rules-1">
+<span class="eqno">(67)<a class="headerlink" href="#equation-include-schedulemanagement-priority-rules-1" title="Link to this equation"></a></span>\[v(j) = d_j\]</div>
+<p>Short activities start first, which frees resources quickly. The rule ignores
+the network, so it is mainly a baseline and a component of hybrid rules.</p>
+<p><strong>LPT: Longest Processing Time</strong> (N23 #1) <span class="bibtex-citation" id="id4">[<a class="reference internal" href="../../index.html#id19" title="W. Liu, J. Zhang, M. Vanhoucke, and W. Guo. Resource allocation models and heuristics for the multi-project scheduling with global resource transfers and local resource constraints. Computers &amp; Industrial Engineering, 2025. doi:10.1016/j.cie.2024.110843.">19</a>]</span>. Key <code class="docutils literal notranslate"><span class="pre">lpt</span></code>, max.</p>
+<div class="math notranslate nohighlight" id="equation-include-schedulemanagement-priority-rules-2">
+<span class="eqno">(68)<a class="headerlink" href="#equation-include-schedulemanagement-priority-rules-2" title="Link to this equation"></a></span>\[v(j) = d_j\]</div>
+<p>Long activities start early so that they do not become the project tail. This
+is useful when a few long tasks, such as turbine or generator work, dominate
+the outage.</p>
+<p><strong>N: Minimum task number</strong> (N23 #43) <span class="bibtex-citation" id="id5">[<a class="reference internal" href="../../index.html#id30" title="L. Capacho Betancourt. ASALBP: the Alternative Subgraphs Assembly Line Balancing Problem. Formalization and Resolution Procedures. PhD thesis, Technical University of Catalonia, 2007.">20</a>]</span>. Key <code class="docutils literal notranslate"><span class="pre">act_index</span></code>,
+min.</p>
+<div class="math notranslate nohighlight" id="equation-include-schedulemanagement-priority-rules-3">
+<span class="eqno">(69)<a class="headerlink" href="#equation-include-schedulemanagement-priority-rules-3" title="Link to this equation"></a></span>\[v(j) = \text{position of } j \text{ in the input order}\]</div>
+<p>This rule follows the order in which the planner listed the tasks. It serves
+as a reference rule and as a deterministic tie-breaker.</p>
+</section>
+<section id="network-information-rules">
+<h2>Network-information rules<a class="headerlink" href="#network-information-rules" title="Link to this heading"></a></h2>
+<p>These rules use the structure of the precedence network.</p>
+<p><strong>MIS / LIS: Most / Least Immediate Successors</strong> (N23 #3, #4)
+<span class="bibtex-citation" id="id6">[<a class="reference internal" href="../../index.html#id19" title="W. Liu, J. Zhang, M. Vanhoucke, and W. Guo. Resource allocation models and heuristics for the multi-project scheduling with global resource transfers and local resource constraints. Computers &amp; Industrial Engineering, 2025. doi:10.1016/j.cie.2024.110843.">19</a>]</span>. Keys <code class="docutils literal notranslate"><span class="pre">mis</span></code> (max) and <code class="docutils literal notranslate"><span class="pre">lis</span></code> (min).</p>
+<div class="math notranslate nohighlight" id="equation-include-schedulemanagement-priority-rules-4">
+<span class="eqno">(70)<a class="headerlink" href="#equation-include-schedulemanagement-priority-rules-4" title="Link to this equation"></a></span>\[v(j) = |S_j|\]</div>
+<p>MIS starts the activities that release the most work right away.</p>
+<p><strong>MTS / LTS: Most / Least Total Successors</strong> (N23 #5, #6)
+<span class="bibtex-citation" id="id7">[<a class="reference internal" href="../../index.html#id15" title="R. Kolisch and S. Hartmann. Heuristic algorithms for the resource-constrained project scheduling problem: classification and computational analysis. In J. W\c eglarz, editor, Project Scheduling: Recent Models, Algorithms and Applications, pages 147–178. Kluwer Academic Publishers, Boston, 1999.">9</a>, <a class="reference internal" href="../../index.html#id19" title="W. Liu, J. Zhang, M. Vanhoucke, and W. Guo. Resource allocation models and heuristics for the multi-project scheduling with global resource transfers and local resource constraints. Computers &amp; Industrial Engineering, 2025. doi:10.1016/j.cie.2024.110843.">19</a>]</span>. Keys <code class="docutils literal notranslate"><span class="pre">mts_exact</span></code> (max) and <code class="docutils literal notranslate"><span class="pre">lts</span></code> (min).</p>
+<div class="math notranslate nohighlight" id="equation-include-schedulemanagement-priority-rules-5">
+<span class="eqno">(71)<a class="headerlink" href="#equation-include-schedulemanagement-priority-rules-5" title="Link to this equation"></a></span>\[v(j) = |\bar S_j|\]</div>
+<p>MTS gives priority to activities that gate large parts of the network, and it
+is a robust general-purpose rule. LTS is its mirror and is mainly useful for
+diversity in multi-pass runs.</p>
+<p>The key <code class="docutils literal notranslate"><span class="pre">mts</span></code> (max) is a LOGOS variant of MTS that counts a shared
+descendant once for every path to it. It is computed by
+<span class="math notranslate nohighlight">\(v(j) = \sum_{i \in S_j} \big(1 + v(i)\big)\)</span>, which gives more weight to
+activities upstream of merging paths. <code class="docutils literal notranslate"><span class="pre">mts</span></code> is kept for reproducibility of
+earlier results; <code class="docutils literal notranslate"><span class="pre">mts_exact</span></code> gives the literature definition.</p>
+<p><strong>MTP: Most Total Predecessors</strong> (LOGOS addition). Keys <code class="docutils literal notranslate"><span class="pre">mtp_exact</span></code> and
+<code class="docutils literal notranslate"><span class="pre">mtp</span></code> (path-count variant), max.</p>
+<div class="math notranslate nohighlight" id="equation-include-schedulemanagement-priority-rules-6">
+<span class="eqno">(72)<a class="headerlink" href="#equation-include-schedulemanagement-priority-rules-6" title="Link to this equation"></a></span>\[v(j) = |\bar P_j|\]</div>
+<p>This rule favors activities deep in the network. Its main use is as an input
+of the learned rules.</p>
+<p><strong>NP: Number of Predecessors</strong> (N23 #38, adapted). Key <code class="docutils literal notranslate"><span class="pre">np</span></code>, min.</p>
+<div class="math notranslate nohighlight" id="equation-include-schedulemanagement-priority-rules-7">
+<span class="eqno">(73)<a class="headerlink" href="#equation-include-schedulemanagement-priority-rules-7" title="Link to this equation"></a></span>\[v(j) = |P_j|\]</div>
+<p>In <span class="bibtex-citation" id="id8">[<a class="reference internal" href="../../index.html#id30" title="L. Capacho Betancourt. ASALBP: the Alternative Subgraphs Assembly Line Balancing Problem. Formalization and Resolution Procedures. PhD thesis, Technical University of Catalonia, 2007.">20</a>]</span>, NP ranks subgraphs. LOGOS applies it at the activity
+level, where it favors loosely constrained work.</p>
+<p><strong>LFS: Least Float per Successor</strong> (N23 #7) <span class="bibtex-citation" id="id9">[<a class="reference internal" href="../../index.html#id19" title="W. Liu, J. Zhang, M. Vanhoucke, and W. Guo. Resource allocation models and heuristics for the multi-project scheduling with global resource transfers and local resource constraints. Computers &amp; Industrial Engineering, 2025. doi:10.1016/j.cie.2024.110843.">19</a>]</span>. Key <code class="docutils literal notranslate"><span class="pre">lfs</span></code>, min.</p>
+<div class="math notranslate nohighlight" id="equation-include-schedulemanagement-priority-rules-8">
+<span class="eqno">(74)<a class="headerlink" href="#equation-include-schedulemanagement-priority-rules-8" title="Link to this equation"></a></span>\[v(j) = \frac{LS_j - ES_j}{\max(1, |S_j|)}\]</div>
+<p>This rule combines urgency (float) with impact (number of immediate
+successors). An activity with little float and many successors goes first.</p>
+<p><strong>LNRJ: Least Non-Related Jobs</strong> (N23 #8) <span class="bibtex-citation" id="id10">[<a class="reference internal" href="../../index.html#id19" title="W. Liu, J. Zhang, M. Vanhoucke, and W. Guo. Resource allocation models and heuristics for the multi-project scheduling with global resource transfers and local resource constraints. Computers &amp; Industrial Engineering, 2025. doi:10.1016/j.cie.2024.110843.">19</a>, <a class="reference internal" href="../../index.html#id20" title="J. Luo, M. Vanhoucke, and J. Coelho. Automated design of priority rules for resource-constrained project scheduling problem using surrogate-assisted genetic programming. Swarm and Evolutionary Computation, 2023. doi:10.1016/j.swevo.2023.101339.">21</a>]</span>. Key
+<code class="docutils literal notranslate"><span class="pre">lnrj</span></code>, min.</p>
+<div class="math notranslate nohighlight" id="equation-include-schedulemanagement-priority-rules-9">
+<span class="eqno">(75)<a class="headerlink" href="#equation-include-schedulemanagement-priority-rules-9" title="Link to this equation"></a></span>\[v(j) = n - |\bar P_j| - |\bar S_j|\]</div>
+<p>Activities that are precedence-related to many others, and therefore cannot
+run in parallel with them, are scheduled first. Activities that can run in
+parallel with many others are left as flexible fill work.</p>
+<p><strong>LPF: Longest Path Following</strong> (N23 #9) <span class="bibtex-citation" id="id11">[<a class="reference internal" href="../../index.html#id19" title="W. Liu, J. Zhang, M. Vanhoucke, and W. Guo. Resource allocation models and heuristics for the multi-project scheduling with global resource transfers and local resource constraints. Computers &amp; Industrial Engineering, 2025. doi:10.1016/j.cie.2024.110843.">19</a>, <a class="reference internal" href="../../index.html#id20" title="J. Luo, M. Vanhoucke, and J. Coelho. Automated design of priority rules for resource-constrained project scheduling problem using surrogate-assisted genetic programming. Swarm and Evolutionary Computation, 2023. doi:10.1016/j.swevo.2023.101339.">21</a>]</span>. Key
+<code class="docutils literal notranslate"><span class="pre">lpf</span></code>, max.</p>
+<div class="math notranslate nohighlight" id="equation-include-schedulemanagement-priority-rules-10">
+<span class="eqno">(76)<a class="headerlink" href="#equation-include-schedulemanagement-priority-rules-10" title="Link to this equation"></a></span>\[v(j) = Level_j\]</div>
+<p><span class="math notranslate nohighlight">\(Level_j\)</span> counts <em>activities</em>, not hours, on the longest path to the
+end. It measures the topological depth still to go, so it differs from LST
+when durations vary.</p>
+<p><strong>MS/L: Most Successors per Level</strong> (N23 #10) <span class="bibtex-citation" id="id12">[<a class="reference internal" href="../../index.html#id19" title="W. Liu, J. Zhang, M. Vanhoucke, and W. Guo. Resource allocation models and heuristics for the multi-project scheduling with global resource transfers and local resource constraints. Computers &amp; Industrial Engineering, 2025. doi:10.1016/j.cie.2024.110843.">19</a>, <a class="reference internal" href="../../index.html#id20" title="J. Luo, M. Vanhoucke, and J. Coelho. Automated design of priority rules for resource-constrained project scheduling problem using surrogate-assisted genetic programming. Swarm and Evolutionary Computation, 2023. doi:10.1016/j.swevo.2023.101339.">21</a>]</span>. Key
+<code class="docutils literal notranslate"><span class="pre">ms_l</span></code>, max.</p>
+<div class="math notranslate nohighlight" id="equation-include-schedulemanagement-priority-rules-11">
+<span class="eqno">(77)<a class="headerlink" href="#equation-include-schedulemanagement-priority-rules-11" title="Link to this equation"></a></span>\[v(j) = \frac{|\bar S_j|}{Level_j}\]</div>
+<p>This rule favors activities that open up a wide downstream network within a
+short chain.</p>
+<p><strong>GRPW / RPW: (Greatest) Rank Positional Weight</strong> (N23 #11)
+<span class="bibtex-citation" id="id13">[<a class="reference internal" href="../../index.html#id15" title="R. Kolisch and S. Hartmann. Heuristic algorithms for the resource-constrained project scheduling problem: classification and computational analysis. In J. W\c eglarz, editor, Project Scheduling: Recent Models, Algorithms and Applications, pages 147–178. Kluwer Academic Publishers, Boston, 1999.">9</a>, <a class="reference internal" href="../../index.html#id19" title="W. Liu, J. Zhang, M. Vanhoucke, and W. Guo. Resource allocation models and heuristics for the multi-project scheduling with global resource transfers and local resource constraints. Computers &amp; Industrial Engineering, 2025. doi:10.1016/j.cie.2024.110843.">19</a>, <a class="reference internal" href="../../index.html#id22" title="R. Alvarez-Valdés and J. M. Tamarit. Heuristic algorithms for resource-constrained project scheduling: a review and an empirical analysis. In R. Słowiński and J. W\c eglarz, editors, Advances in Project Scheduling, pages 113–134. Elsevier, Amsterdam, 1989.">22</a>]</span>. Keys <code class="docutils literal notranslate"><span class="pre">grpw_imm</span></code> and <code class="docutils literal notranslate"><span class="pre">rpw</span></code>,
+max.</p>
+<div class="math notranslate nohighlight" id="equation-include-schedulemanagement-priority-rules-12">
+<span class="eqno">(78)<a class="headerlink" href="#equation-include-schedulemanagement-priority-rules-12" title="Link to this equation"></a></span>\[\text{GRPW}_j = d_j + \sum_{i \in S_j} d_i, \qquad
+\text{RPW}_j  = d_j + \sum_{i \in \bar S_j} d_i\]</div>
+<p>These rules favor activities with a large downstream workload. GRPW is among
+the best rules for the parallel SGS <span class="bibtex-citation" id="id14">[<a class="reference internal" href="../../index.html#id22" title="R. Alvarez-Valdés and J. M. Tamarit. Heuristic algorithms for resource-constrained project scheduling: a review and an empirical analysis. In R. Słowiński and J. W\c eglarz, editors, Advances in Project Scheduling, pages 113–134. Elsevier, Amsterdam, 1989.">22</a>]</span>.</p>
+<p>The key <code class="docutils literal notranslate"><span class="pre">grpw</span></code> (max) is a LOGOS variant that sums the durations of the
+<em>predecessors</em> over all paths, <span class="math notranslate nohighlight">\(v(j) = d_j + \sum_{\text{paths to } j}
+d_{\text{pred}}\)</span>. It rewards activities late in the network, which is the
+opposite of the classical intent. It is kept because earlier optimization
+baselines depend on it. Prefer <code class="docutils literal notranslate"><span class="pre">grpw_imm</span></code> or <code class="docutils literal notranslate"><span class="pre">rpw</span></code> in new studies.</p>
+<p><strong>LRPW: Least Rank Positional Weight</strong> (N23 #13)
+<span class="bibtex-citation" id="id15">[<a class="reference internal" href="../../index.html#id18" title="R. Nekoueian, T. Servranckx, and M. Vanhoucke. Constructive heuristics for selecting and scheduling alternative subgraphs in resource-constrained projects. Computers &amp; Industrial Engineering, 182:109399, 2023. doi:10.1016/j.cie.2023.109399.">18</a>, <a class="reference internal" href="../../index.html#id19" title="W. Liu, J. Zhang, M. Vanhoucke, and W. Guo. Resource allocation models and heuristics for the multi-project scheduling with global resource transfers and local resource constraints. Computers &amp; Industrial Engineering, 2025. doi:10.1016/j.cie.2024.110843.">19</a>]</span>. Keys <code class="docutils literal notranslate"><span class="pre">lrpw</span></code> and <code class="docutils literal notranslate"><span class="pre">lrpw_imm</span></code>, min.</p>
+<div class="math notranslate nohighlight" id="equation-include-schedulemanagement-priority-rules-13">
+<span class="eqno">(79)<a class="headerlink" href="#equation-include-schedulemanagement-priority-rules-13" title="Link to this equation"></a></span>\[\texttt{lrpw}:\ v(j) = d_j + \sum_{i \in \bar S_j} d_i, \qquad
+\texttt{lrpw\_imm}:\ v(j) = d_j + \sum_{i \in S_j} d_i\]</div>
+<p><code class="docutils literal notranslate"><span class="pre">lrpw</span></code> follows the worked example in <span class="bibtex-citation" id="id16">[<a class="reference internal" href="../../index.html#id18" title="R. Nekoueian, T. Servranckx, and M. Vanhoucke. Constructive heuristics for selecting and scheduling alternative subgraphs in resource-constrained projects. Computers &amp; Industrial Engineering, 182:109399, 2023. doi:10.1016/j.cie.2023.109399.">18</a>]</span>, which uses all
+successors. <code class="docutils literal notranslate"><span class="pre">lrpw_imm</span></code> follows the immediate-successor definition in
+<span class="bibtex-citation" id="id17">[<a class="reference internal" href="../../index.html#id19" title="W. Liu, J. Zhang, M. Vanhoucke, and W. Guo. Resource allocation models and heuristics for the multi-project scheduling with global resource transfers and local resource constraints. Computers &amp; Industrial Engineering, 2025. doi:10.1016/j.cie.2024.110843.">19</a>]</span>. Short, light subnetworks are completed first. Although this
+seems counterintuitive, LRPW was the best single rule in the study of
+<span class="bibtex-citation" id="id18">[<a class="reference internal" href="../../index.html#id18" title="R. Nekoueian, T. Servranckx, and M. Vanhoucke. Constructive heuristics for selecting and scheduling alternative subgraphs in resource-constrained projects. Computers &amp; Industrial Engineering, 182:109399, 2023. doi:10.1016/j.cie.2023.109399.">18</a>]</span>.</p>
+<p><strong>GPRPW: Greatest Proportional Rank Positional Weight</strong> (N23 #12)
+<span class="bibtex-citation" id="id19">[<a class="reference internal" href="../../index.html#id19" title="W. Liu, J. Zhang, M. Vanhoucke, and W. Guo. Resource allocation models and heuristics for the multi-project scheduling with global resource transfers and local resource constraints. Computers &amp; Industrial Engineering, 2025. doi:10.1016/j.cie.2024.110843.">19</a>]</span>. Key <code class="docutils literal notranslate"><span class="pre">gprpw</span></code>, max.</p>
+<div class="math notranslate nohighlight" id="equation-include-schedulemanagement-priority-rules-14">
+<span class="eqno">(80)<a class="headerlink" href="#equation-include-schedulemanagement-priority-rules-14" title="Link to this equation"></a></span>\[v(j) = \frac{d_j + \sum_{i \in S_j} d_i}{d_j}\]</div>
+<p>This is GRPW relative to the activity’s own duration. It favors short
+activities with long immediate successors. For zero-duration activities
+(dummies and milestones), <span class="math notranslate nohighlight">\(v(j) = 1 + \sum_{i \in S_j} d_i\)</span>.</p>
+<p><strong>MTSPT: Most Total Successors Processing Time</strong> (N23 #19) <span class="bibtex-citation" id="id20">[<a class="reference internal" href="../../index.html#id19" title="W. Liu, J. Zhang, M. Vanhoucke, and W. Guo. Resource allocation models and heuristics for the multi-project scheduling with global resource transfers and local resource constraints. Computers &amp; Industrial Engineering, 2025. doi:10.1016/j.cie.2024.110843.">19</a>]</span>.
+Key <code class="docutils literal notranslate"><span class="pre">mtspt</span></code>, max.</p>
+<div class="math notranslate nohighlight" id="equation-include-schedulemanagement-priority-rules-15">
+<span class="eqno">(81)<a class="headerlink" href="#equation-include-schedulemanagement-priority-rules-15" title="Link to this equation"></a></span>\[v(j) = \sum_{i \in \bar S_j} d_i\]</div>
+<p>This is RPW without the activity’s own duration.</p>
+<p><strong>TTS: Task time plus total successors</strong> (N23 #45, adapted)
+<span class="bibtex-citation" id="id21">[<a class="reference internal" href="../../index.html#id30" title="L. Capacho Betancourt. ASALBP: the Alternative Subgraphs Assembly Line Balancing Problem. Formalization and Resolution Procedures. PhD thesis, Technical University of Catalonia, 2007.">20</a>]</span>. Key <code class="docutils literal notranslate"><span class="pre">tts_alb</span></code>, max.</p>
+<div class="math notranslate nohighlight" id="equation-include-schedulemanagement-priority-rules-16">
+<span class="eqno">(82)<a class="headerlink" href="#equation-include-schedulemanagement-priority-rules-16" title="Link to this equation"></a></span>\[v(j) = d_j + |\bar S_j|\]</div>
+<p>The two terms have different units (hours and a count), so treat this rule as
+experimental.</p>
+<p><strong>STS: Maximum average successor time</strong> (N23 #46, adapted)
+<span class="bibtex-citation" id="id22">[<a class="reference internal" href="../../index.html#id30" title="L. Capacho Betancourt. ASALBP: the Alternative Subgraphs Assembly Line Balancing Problem. Formalization and Resolution Procedures. PhD thesis, Technical University of Catalonia, 2007.">20</a>]</span>. Key <code class="docutils literal notranslate"><span class="pre">sts</span></code>, max.</p>
+<div class="math notranslate nohighlight" id="equation-include-schedulemanagement-priority-rules-17">
+<span class="eqno">(83)<a class="headerlink" href="#equation-include-schedulemanagement-priority-rules-17" title="Link to this equation"></a></span>\[v(j) = \frac{\sum_{i \in \bar S_j} d_i}{\max(1, |\bar S_j|)}\]</div>
+<p><strong>TSSK: Total successors divided by slack</strong> (N23 #47, adapted)
+<span class="bibtex-citation" id="id23">[<a class="reference internal" href="../../index.html#id30" title="L. Capacho Betancourt. ASALBP: the Alternative Subgraphs Assembly Line Balancing Problem. Formalization and Resolution Procedures. PhD thesis, Technical University of Catalonia, 2007.">20</a>]</span>. Key <code class="docutils literal notranslate"><span class="pre">tssk</span></code>, max.</p>
+<div class="math notranslate nohighlight" id="equation-include-schedulemanagement-priority-rules-18">
+<span class="eqno">(84)<a class="headerlink" href="#equation-include-schedulemanagement-priority-rules-18" title="Link to this equation"></a></span>\[v(j) = \frac{|\bar S_j|}{TF_j + 1}\]</div>
+<p>This is a ratio of impact to urgency, similar in spirit to LFS. In
+<span class="bibtex-citation" id="id24">[<a class="reference internal" href="../../index.html#id30" title="L. Capacho Betancourt. ASALBP: the Alternative Subgraphs Assembly Line Balancing Problem. Formalization and Resolution Procedures. PhD thesis, Technical University of Catalonia, 2007.">20</a>]</span>, the slack is measured in workstations; LOGOS uses the
+total float in hours.</p>
+</section>
+<section id="resource-information-rules">
+<h2>Resource-information rules<a class="headerlink" href="#resource-information-rules" title="Link to this heading"></a></h2>
+<p>These rules use the resource demands of the activities. In LOGOS, the demand
+combines crew skills, equipment, and location zones.</p>
+<p><strong>GRD / SRD: Greatest / Smallest Resource Demand</strong> (N23 #20)
+<span class="bibtex-citation" id="id25">[<a class="reference internal" href="../../index.html#id19" title="W. Liu, J. Zhang, M. Vanhoucke, and W. Guo. Resource allocation models and heuristics for the multi-project scheduling with global resource transfers and local resource constraints. Computers &amp; Industrial Engineering, 2025. doi:10.1016/j.cie.2024.110843.">19</a>]</span>. Keys <code class="docutils literal notranslate"><span class="pre">grd</span></code> (max) and <code class="docutils literal notranslate"><span class="pre">srd</span></code> (min).</p>
+<div class="math notranslate nohighlight" id="equation-include-schedulemanagement-priority-rules-19">
+<span class="eqno">(85)<a class="headerlink" href="#equation-include-schedulemanagement-priority-rules-19" title="Link to this equation"></a></span>\[v(j) = d_j \sum_{k \in K} r_{jk} = W_j\]</div>
+<p>GRD is the work content of the activity. It starts heavy crew and equipment
+jobs early so that they do not collide later. The sum is not normalized, so
+plentiful resources (for example, laborers) dominate scarce ones (for example,
+cranes). When capacities differ widely, prefer <code class="docutils literal notranslate"><span class="pre">trs</span></code> or <code class="docutils literal notranslate"><span class="pre">avgrr</span></code>.</p>
+<p><strong>GRR / SRR: Greatest / Smallest Resource Requirement</strong> (N23 #20, #21)
+<span class="bibtex-citation" id="id26">[<a class="reference internal" href="../../index.html#id19" title="W. Liu, J. Zhang, M. Vanhoucke, and W. Guo. Resource allocation models and heuristics for the multi-project scheduling with global resource transfers and local resource constraints. Computers &amp; Industrial Engineering, 2025. doi:10.1016/j.cie.2024.110843.">19</a>]</span>. Keys <code class="docutils literal notranslate"><span class="pre">grr</span></code> (max) and <code class="docutils literal notranslate"><span class="pre">srr</span></code> (min).</p>
+<div class="math notranslate nohighlight" id="equation-include-schedulemanagement-priority-rules-20">
+<span class="eqno">(86)<a class="headerlink" href="#equation-include-schedulemanagement-priority-rules-20" title="Link to this equation"></a></span>\[v(j) = \sum_{k \in K} r_{jk}\]</div>
+<p><strong>TRD: Total Resource Demand</strong> (N23 #24) <span class="bibtex-citation" id="id27">[<a class="reference internal" href="../../index.html#id19" title="W. Liu, J. Zhang, M. Vanhoucke, and W. Guo. Resource allocation models and heuristics for the multi-project scheduling with global resource transfers and local resource constraints. Computers &amp; Industrial Engineering, 2025. doi:10.1016/j.cie.2024.110843.">19</a>]</span>. Key <code class="docutils literal notranslate"><span class="pre">trd</span></code>, min.
+TRD has the same definition as SRR and is registered as a separate key.</p>
+<p><strong>RR family: normalized resource requirement.</strong> Keys <code class="docutils literal notranslate"><span class="pre">rr</span></code>, <code class="docutils literal notranslate"><span class="pre">avgrr</span></code>,
+<code class="docutils literal notranslate"><span class="pre">maxrr</span></code>, and <code class="docutils literal notranslate"><span class="pre">minrr</span></code>, all max.</p>
+<div class="math notranslate nohighlight" id="equation-include-schedulemanagement-priority-rules-21">
+<span class="eqno">(87)<a class="headerlink" href="#equation-include-schedulemanagement-priority-rules-21" title="Link to this equation"></a></span>\[\text{rr}_j = \frac{|\{k : u_{jk} &gt; 0\}|}{|K|}, \quad
+\text{avgrr}_j = \frac{1}{|K|} \sum_{k} u_{jk}, \quad
+\text{maxrr}_j = \max_{k} u_{jk}, \quad
+\text{minrr}_j = \min_{k} u_{jk}\]</div>
+<p><code class="docutils literal notranslate"><span class="pre">maxrr</span></code> is the bottleneck rule: it favors activities that use a large share
+of some scarce resource. <code class="docutils literal notranslate"><span class="pre">minrr</span></code> is usually zero, because few activities
+use every resource. These four quantities are also inputs of the learned
+rules.</p>
+<p><strong>TRS: Total Resource Scarcity</strong> (N23 #25) <span class="bibtex-citation" id="id28">[<a class="reference internal" href="../../index.html#id19" title="W. Liu, J. Zhang, M. Vanhoucke, and W. Guo. Resource allocation models and heuristics for the multi-project scheduling with global resource transfers and local resource constraints. Computers &amp; Industrial Engineering, 2025. doi:10.1016/j.cie.2024.110843.">19</a>]</span>. Key <code class="docutils literal notranslate"><span class="pre">trs</span></code>, min.</p>
+<div class="math notranslate nohighlight" id="equation-include-schedulemanagement-priority-rules-22">
+<span class="eqno">(88)<a class="headerlink" href="#equation-include-schedulemanagement-priority-rules-22" title="Link to this equation"></a></span>\[v(j) = \sum_{k \in K} \frac{r_{jk}}{a_k}\]</div>
+<p>Activities that use little of the scarce capacity go first. This is the
+reverse of <code class="docutils literal notranslate"><span class="pre">avgrr</span></code>.</p>
+<p><strong>GCRR / SCRR: Greatest / Smallest Cumulative Resource Requirement</strong>
+(N23 #22, #23) <span class="bibtex-citation" id="id29">[<a class="reference internal" href="../../index.html#id18" title="R. Nekoueian, T. Servranckx, and M. Vanhoucke. Constructive heuristics for selecting and scheduling alternative subgraphs in resource-constrained projects. Computers &amp; Industrial Engineering, 182:109399, 2023. doi:10.1016/j.cie.2023.109399.">18</a>, <a class="reference internal" href="../../index.html#id19" title="W. Liu, J. Zhang, M. Vanhoucke, and W. Guo. Resource allocation models and heuristics for the multi-project scheduling with global resource transfers and local resource constraints. Computers &amp; Industrial Engineering, 2025. doi:10.1016/j.cie.2024.110843.">19</a>]</span>. Keys <code class="docutils literal notranslate"><span class="pre">gcrr</span></code> (max) and
+<code class="docutils literal notranslate"><span class="pre">scrr</span></code> (min).</p>
+<div class="math notranslate nohighlight" id="equation-include-schedulemanagement-priority-rules-23">
+<span class="eqno">(89)<a class="headerlink" href="#equation-include-schedulemanagement-priority-rules-23" title="Link to this equation"></a></span>\[v(j) = W_j + \sum_{i \in S_j} W_i\]</div>
+<p>This is the work content of <span class="math notranslate nohighlight">\(j\)</span> plus that of its immediate successors.
+SCRR was the second-best single rule in <span class="bibtex-citation" id="id30">[<a class="reference internal" href="../../index.html#id18" title="R. Nekoueian, T. Servranckx, and M. Vanhoucke. Constructive heuristics for selecting and scheduling alternative subgraphs in resource-constrained projects. Computers &amp; Industrial Engineering, 182:109399, 2023. doi:10.1016/j.cie.2023.109399.">18</a>]</span>.</p>
+<p><strong>WRUP: Weighted Resource Utilization and Precedence</strong> (N23 #30)
+<span class="bibtex-citation" id="id31">[<a class="reference internal" href="../../index.html#id19" title="W. Liu, J. Zhang, M. Vanhoucke, and W. Guo. Resource allocation models and heuristics for the multi-project scheduling with global resource transfers and local resource constraints. Computers &amp; Industrial Engineering, 2025. doi:10.1016/j.cie.2024.110843.">19</a>]</span>. Key <code class="docutils literal notranslate"><span class="pre">wrup</span></code>, max.</p>
+<div class="math notranslate nohighlight" id="equation-include-schedulemanagement-priority-rules-24">
+<span class="eqno">(90)<a class="headerlink" href="#equation-include-schedulemanagement-priority-rules-24" title="Link to this equation"></a></span>\[v(j) = 0.7\,|S_j| + 0.3 \sum_{k \in K} \frac{r_{jk}}{a_k}\]</div>
+<p>The successor count is not normalized, so it usually dominates the resource
+term.</p>
+<p><strong>WACRU: Weighted Activity Criticality and Resource Utilization</strong> (N23 #29)
+<span class="bibtex-citation" id="id32">[<a class="reference internal" href="../../index.html#id20" title="J. Luo, M. Vanhoucke, and J. Coelho. Automated design of priority rules for resource-constrained project scheduling problem using surrogate-assisted genetic programming. Swarm and Evolutionary Computation, 2023. doi:10.1016/j.swevo.2023.101339.">21</a>, <a class="reference internal" href="../../index.html#id21" title="Y. Wang, Z. He, L.-P. Kerkhove, and M. Vanhoucke. On the performance of priority rules for the stochastic resource constrained multi-project scheduling problem. Computers &amp; Industrial Engineering, 114:223–234, 2017. doi:10.1016/j.cie.2017.10.021.">23</a>]</span>. Key <code class="docutils literal notranslate"><span class="pre">wacru</span></code>, max.</p>
+<div class="math notranslate nohighlight" id="equation-include-schedulemanagement-priority-rules-25">
+<span class="eqno">(91)<a class="headerlink" href="#equation-include-schedulemanagement-priority-rules-25" title="Link to this equation"></a></span>\[v(j) = w \sum_{q \in S_j} \big(1 + TF_q\big)^{-\alpha}
+     + (1 - w) \sum_{k \in K} \frac{r_{jk}}{a_k}\]</div>
+<p>The first term measures criticality: many critical immediate successors give
+a high value. <span class="bibtex-citation" id="id33">[<a class="reference internal" href="../../index.html#id21" title="Y. Wang, Z. He, L.-P. Kerkhove, and M. Vanhoucke. On the performance of priority rules for the stochastic resource constrained multi-project scheduling problem. Computers &amp; Industrial Engineering, 114:223–234, 2017. doi:10.1016/j.cie.2017.10.021.">23</a>]</span> uses <span class="math notranslate nohighlight">\(w = \alpha = 0.5\)</span>, while
+<span class="bibtex-citation" id="id34">[<a class="reference internal" href="../../index.html#id18" title="R. Nekoueian, T. Servranckx, and M. Vanhoucke. Constructive heuristics for selecting and scheduling alternative subgraphs in resource-constrained projects. Computers &amp; Industrial Engineering, 182:109399, 2023. doi:10.1016/j.cie.2023.109399.">18</a>]</span> uses <span class="math notranslate nohighlight">\(w = 0.3\)</span>. LOGOS uses <span class="math notranslate nohighlight">\(w = 0.3\)</span> and
+<span class="math notranslate nohighlight">\(\alpha = 0.5\)</span>.</p>
+</section>
+<section id="scheduling-information-rules">
+<h2>Scheduling-information rules<a class="headerlink" href="#scheduling-information-rules" title="Link to this heading"></a></h2>
+<p>These rules use the CPM times from <a class="reference internal" href="../rcpsp.html#sec-pert-class"><span class="std std-ref">The Pert Class</span></a>
+<span class="bibtex-citation" id="id35">[<a class="reference internal" href="../../index.html#id13" title="R. Kolisch. Efficient priority rules for the resource-constrained project scheduling problem. Journal of Operations Management, 14(3):179–192, 1996.">13</a>, <a class="reference internal" href="../../index.html#id23" title="E. W. Davis and J. H. Patterson. A comparison of heuristic and optimum solutions in resource-constrained project scheduling. Management Science, 21(8):944–955, 1975.">24</a>]</span>. The CPM values include lags,
+mobilization leads, and time-window tightening.</p>
+<table class="docutils align-default">
+<colgroup>
+<col style="width: 36.6%" />
+<col style="width: 14.6%" />
+<col style="width: 36.6%" />
+<col style="width: 12.2%" />
+</colgroup>
+<thead>
+<tr class="row-odd"><th class="head"><p>Rule (N23 ID)</p></th>
+<th class="head"><p>Key</p></th>
+<th class="head"><p><span class="math notranslate nohighlight">\(v(j)\)</span></p></th>
+<th class="head"><p>Dir.</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p>EST: Earliest Start Time (#14)</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">es</span></code></p></td>
+<td><p><span class="math notranslate nohighlight">\(ES_j\)</span></p></td>
+<td><p>min</p></td>
+</tr>
+<tr class="row-odd"><td><p>EFT: Earliest Finish Time (#15)</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">ef</span></code></p></td>
+<td><p><span class="math notranslate nohighlight">\(EF_j\)</span></p></td>
+<td><p>min</p></td>
+</tr>
+<tr class="row-even"><td><p>LST: Latest Start Time (#16)</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">ls</span></code></p></td>
+<td><p><span class="math notranslate nohighlight">\(LS_j\)</span></p></td>
+<td><p>min</p></td>
+</tr>
+<tr class="row-odd"><td><p>LFT: Latest Finish Time (#17), the default</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">lf</span></code></p></td>
+<td><p><span class="math notranslate nohighlight">\(LF_j\)</span></p></td>
+<td><p>min</p></td>
+</tr>
+<tr class="row-even"><td><p>MSLK: Minimum Slack (#18)</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">mslk</span></code></p></td>
+<td><p><span class="math notranslate nohighlight">\(TF_j = LS_j - ES_j\)</span></p></td>
+<td><p>min</p></td>
+</tr>
+<tr class="row-odd"><td><p>Max LST (#54)</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">max_lst</span></code></p></td>
+<td><p><span class="math notranslate nohighlight">\(LS_j\)</span></p></td>
+<td><p>max</p></td>
+</tr>
+<tr class="row-even"><td><p>Max LFT (#55)</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">max_lft</span></code></p></td>
+<td><p><span class="math notranslate nohighlight">\(LF_j\)</span></p></td>
+<td><p>max</p></td>
+</tr>
+</tbody>
+</table>
+<p>LFT and LST are the classical choices for meeting deadlines. They work well on
+outage networks where the critical path dominates. MSLK often does better on
+resource-heavy instances. EST and EFT follow the CPM plan, much like
+first-in-first-out. Max LST and Max LFT were designed for choosing between
+alternative subgraphs. In a plain RCPSP they deliberately defer critical work,
+so use them only for diversity.</p>
+</section>
+<section id="dynamic-rules">
+<h2>Dynamic rules<a class="headerlink" href="#dynamic-rules" title="Link to this heading"></a></h2>
+<p>Dynamic rules are recomputed at each decision time <span class="math notranslate nohighlight">\(t\)</span> from the partial
+schedule.</p>
+<p><strong>WCS: Worst Case Slack</strong> <span class="bibtex-citation" id="id36">[<a class="reference internal" href="../../index.html#id13" title="R. Kolisch. Efficient priority rules for the resource-constrained project scheduling problem. Journal of Operations Management, 14(3):179–192, 1996.">13</a>]</span>. Key <code class="docutils literal notranslate"><span class="pre">wcs</span></code>, min.</p>
+<div class="math notranslate nohighlight" id="equation-include-schedulemanagement-priority-rules-26">
+<span class="eqno">(92)<a class="headerlink" href="#equation-include-schedulemanagement-priority-rules-26" title="Link to this equation"></a></span>\[v(j) = LS_j - \max_{i \in D_t,\, i \ne j} E(j, i)\]</div>
+<p>If <span class="math notranslate nohighlight">\(|D_t| = 1\)</span>, this reduces to <span class="math notranslate nohighlight">\(LS_j - t\)</span>. WCS is one of the
+strongest classical rules for the parallel SGS
+<span class="bibtex-citation" id="id37">[<a class="reference internal" href="../../index.html#id15" title="R. Kolisch and S. Hartmann. Heuristic algorithms for the resource-constrained project scheduling problem: classification and computational analysis. In J. W\c eglarz, editor, Project Scheduling: Recent Models, Algorithms and Applications, pages 147–178. Kluwer Academic Publishers, Boston, 1999.">9</a>, <a class="reference internal" href="../../index.html#id13" title="R. Kolisch. Efficient priority rules for the resource-constrained project scheduling problem. Journal of Operations Management, 14(3):179–192, 1996.">13</a>]</span>. It needs <span class="math notranslate nohighlight">\(O(|D_t|^2)\)</span> pairwise
+feasibility checks per decision.</p>
+<p><strong>ACS: Average Case Slack</strong> <span class="bibtex-citation" id="id38">[<a class="reference internal" href="../../index.html#id13" title="R. Kolisch. Efficient priority rules for the resource-constrained project scheduling problem. Journal of Operations Management, 14(3):179–192, 1996.">13</a>]</span>. Key <code class="docutils literal notranslate"><span class="pre">acs</span></code>, min.</p>
+<div class="math notranslate nohighlight" id="equation-include-schedulemanagement-priority-rules-27">
+<span class="eqno">(93)<a class="headerlink" href="#equation-include-schedulemanagement-priority-rules-27" title="Link to this equation"></a></span>\[v(j) = LS_j - \frac{1}{|D_t|} \sum_{i \in D_t,\, i \ne j} E(j, i)\]</div>
+<p>This is a less pessimistic version of WCS.</p>
+<p><strong>IRSM: Improved Resource Scheduling Method</strong> <span class="bibtex-citation" id="id39">[<a class="reference internal" href="../../index.html#id13" title="R. Kolisch. Efficient priority rules for the resource-constrained project scheduling problem. Journal of Operations Management, 14(3):179–192, 1996.">13</a>]</span>. Key
+<code class="docutils literal notranslate"><span class="pre">irsm</span></code>, min.</p>
+<div class="math notranslate nohighlight" id="equation-include-schedulemanagement-priority-rules-28">
+<span class="eqno">(94)<a class="headerlink" href="#equation-include-schedulemanagement-priority-rules-28" title="Link to this equation"></a></span>\[v(j) = \max_{i \in D_t,\, i \ne j} \max\big(0,\ E(i, j) - LS_i\big)\]</div>
+<p>IRSM picks the activity whose start delays the other candidates least beyond
+their latest start times.</p>
+<p><strong>RSM: Resource Scheduling Method</strong> (N23 #36) <span class="bibtex-citation" id="id40">[<a class="reference internal" href="../../index.html#id31" title="L. R. Shaffer, J. B. Ritter, and W. L. Meyer. The Critical-Path Method. McGraw-Hill, New York, 1965.">25</a>]</span>. Key
+<code class="docutils literal notranslate"><span class="pre">rsm</span></code>, min.</p>
+<div class="math notranslate nohighlight" id="equation-include-schedulemanagement-priority-rules-29">
+<span class="eqno">(95)<a class="headerlink" href="#equation-include-schedulemanagement-priority-rules-29" title="Link to this equation"></a></span>\[v(j) = \max_{i \in D_t,\, i \ne j} \max\big(0,\ t + d_j - LS_i\big)\]</div>
+<p>RSM assumes that every other candidate <span class="math notranslate nohighlight">\(i\)</span> waits for <span class="math notranslate nohighlight">\(j\)</span> to
+finish. It is cheaper than IRSM because no pairwise feasibility check is
+needed.</p>
+<p><strong>ESTD / EFTD / MSLD: Dynamic EST, EFT, and Slack</strong> (N23 #31–33)
+<span class="bibtex-citation" id="id41">[<a class="reference internal" href="../../index.html#id19" title="W. Liu, J. Zhang, M. Vanhoucke, and W. Guo. Resource allocation models and heuristics for the multi-project scheduling with global resource transfers and local resource constraints. Computers &amp; Industrial Engineering, 2025. doi:10.1016/j.cie.2024.110843.">19</a>, <a class="reference internal" href="../../index.html#id21" title="Y. Wang, Z. He, L.-P. Kerkhove, and M. Vanhoucke. On the performance of priority rules for the stochastic resource constrained multi-project scheduling problem. Computers &amp; Industrial Engineering, 114:223–234, 2017. doi:10.1016/j.cie.2017.10.021.">23</a>, <a class="reference internal" href="../../index.html#id24" title="R. Klein. Bidirectional planning: improving priority rule-based heuristics for scheduling resource-constrained projects. European Journal of Operational Research, 127(3):619–638, 2000.">26</a>]</span>. Keys <code class="docutils literal notranslate"><span class="pre">estd</span></code>, <code class="docutils literal notranslate"><span class="pre">eftd</span></code>, and <code class="docutils literal notranslate"><span class="pre">msld</span></code>,
+min.</p>
+<div class="math notranslate nohighlight" id="equation-include-schedulemanagement-priority-rules-30">
+<span class="eqno">(96)<a class="headerlink" href="#equation-include-schedulemanagement-priority-rules-30" title="Link to this equation"></a></span>\[ES_j(t) = \max\Big(t,\ \max_{i \in P_j} \big(F_i + \ell_{ij}\big)\Big),
+\qquad
+\text{EFTD}_j = ES_j(t) + d_j,
+\qquad
+\text{MSLD}_j = LS_j - ES_j(t)\]</div>
+<p>MSLD is MSLK updated with the actual delays. It was the best dynamic rule in
+<span class="bibtex-citation" id="id42">[<a class="reference internal" href="../../index.html#id18" title="R. Nekoueian, T. Servranckx, and M. Vanhoucke. Constructive heuristics for selecting and scheduling alternative subgraphs in resource-constrained projects. Computers &amp; Industrial Engineering, 182:109399, 2023. doi:10.1016/j.cie.2023.109399.">18</a>]</span>. In the LOGOS parallel SGS, every candidate’s
+predecessors have already finished, so <span class="math notranslate nohighlight">\(ES_j(t) = t\)</span>. As a result,
+ESTD ties for all candidates (and is decided by its <code class="docutils literal notranslate"><span class="pre">lf</span></code> tie-breaker), MSLD
+ranks like LST, and EFTD ranks like SPT.</p>
+<p><strong>DRD / DRC / DRS: Dynamic resource rules</strong> (N23 #26–28)
+<span class="bibtex-citation" id="id43">[<a class="reference internal" href="../../index.html#id19" title="W. Liu, J. Zhang, M. Vanhoucke, and W. Guo. Resource allocation models and heuristics for the multi-project scheduling with global resource transfers and local resource constraints. Computers &amp; Industrial Engineering, 2025. doi:10.1016/j.cie.2024.110843.">19</a>, <a class="reference internal" href="../../index.html#id25" title="A. Schirmer and S. Riesenberg. Parameterized heuristics for project scheduling: biased random sampling methods. Manuskripte aus den Instituten für Betriebswirtschaftslehre 456, Institut für Betriebswirtschaftslehre, Universität Kiel, 1997.">27</a>]</span>. Keys <code class="docutils literal notranslate"><span class="pre">drd</span></code>, <code class="docutils literal notranslate"><span class="pre">drc</span></code>, and <code class="docutils literal notranslate"><span class="pre">drs</span></code>,
+min.</p>
+<div class="math notranslate nohighlight" id="equation-include-schedulemanagement-priority-rules-31">
+<span class="eqno">(97)<a class="headerlink" href="#equation-include-schedulemanagement-priority-rules-31" title="Link to this equation"></a></span>\[\text{DRD}_j = \sum_{k} \frac{r_{jk}}{\max_{h \in D_t} r_{hk}}, \qquad
+\text{DRC}_j = \sum_{k} \big(\tilde a_k(t) - r_{jk}\big), \qquad
+\text{DRS}_j = \sum_{k} \frac{r_{jk}}{\tilde a_k(t)}\]</div>
+<p>DRD scales each demand by the largest demand in the decision set and skips
+resources that no candidate uses. DRC prefers activities that leave the least
+capacity unused. DRS is TRS measured against the <em>remaining</em> capacity. If
+<span class="math notranslate nohighlight">\(\tilde a_k(t) = 0\)</span> while <span class="math notranslate nohighlight">\(r_{jk} &gt; 0\)</span>, the activity cannot start,
+and DRS is <span class="math notranslate nohighlight">\(+\infty\)</span>.</p>
+<p><strong>NONDEP: Least Non-Dependent jobs</strong> (N23 #34) <span class="bibtex-citation" id="id44">[<a class="reference internal" href="../../index.html#id27" title="D. F. Cooper. Heuristics for scheduling resource-constrained projects: an experimental investigation. Management Science, 22(11):1186–1194, 1976.">28</a>]</span>. Key
+<code class="docutils literal notranslate"><span class="pre">nondep</span></code>, min.</p>
+<div class="math notranslate nohighlight" id="equation-include-schedulemanagement-priority-rules-32">
+<span class="eqno">(98)<a class="headerlink" href="#equation-include-schedulemanagement-priority-rules-32" title="Link to this equation"></a></span>\[v(j) = \big|\{ i \in D_t \setminus \{j\} : i \notin \bar S_j \cup \bar P_j \}\big|\]</div>
+<p>This is LNRJ restricted to the current decision set. The LOGOS formula is an
+interpretation, because the original definition could not be consulted. As
+with ESTD, candidates in the LOGOS parallel SGS are never precedence-related,
+so NONDEP ties for all candidates.</p>
+<p><strong>MAXSP: Maximum Schedule Pressure</strong> (N23 #35)
+<span class="bibtex-citation" id="id45">[<a class="reference internal" href="../../index.html#id21" title="Y. Wang, Z. He, L.-P. Kerkhove, and M. Vanhoucke. On the performance of priority rules for the stochastic resource constrained multi-project scheduling problem. Computers &amp; Industrial Engineering, 114:223–234, 2017. doi:10.1016/j.cie.2017.10.021.">23</a>, <a class="reference internal" href="../../index.html#id28" title="T. R. Browning and A. A. Yassine. Resource-constrained multi-project scheduling: priority rule performance revisited. International Journal of Production Economics, 126(2):212–228, 2010.">29</a>]</span>. Key <code class="docutils literal notranslate"><span class="pre">maxsp</span></code>, max.</p>
+<div class="math notranslate nohighlight" id="equation-include-schedulemanagement-priority-rules-33">
+<span class="eqno">(99)<a class="headerlink" href="#equation-include-schedulemanagement-priority-rules-33" title="Link to this equation"></a></span>\[v(j) = \frac{t - LF_j}{d_j\, \rho_j}\]</div>
+<p><span class="math notranslate nohighlight">\(\rho_j\)</span> is the fraction of <span class="math notranslate nohighlight">\(j\)</span>’s duration that remains: it is 1
+for activities that have not started and is less than 1 during replanning.
+For zero-duration activities, <span class="math notranslate nohighlight">\(d_j \rho_j = 1\)</span>. MAXSP prioritizes
+activities that are already late relative to their deadline. It was designed
+for multi-project settings.</p>
+<p><strong>RAN: Random</strong> (N23 #37). Key <code class="docutils literal notranslate"><span class="pre">random</span></code>. This rule produces a uniformly
+random order, seeded through <code class="docutils literal notranslate"><span class="pre">Pert(seed=...)</span></code>. It serves as a baseline and as
+a source of diversity for sampling methods.</p>
+</section>
+<section id="learned-rules">
+<h2>Learned rules<a class="headerlink" href="#learned-rules" title="Link to this heading"></a></h2>
+<p>The keys <code class="docutils literal notranslate"><span class="pre">mehh_8000_b</span></code>, <code class="docutils literal notranslate"><span class="pre">mehh_3375_b</span></code>, <code class="docutils literal notranslate"><span class="pre">mehh_1000_b</span></code>, <code class="docutils literal notranslate"><span class="pre">mehh_125_b</span></code>, and
+<code class="docutils literal notranslate"><span class="pre">gphh_b</span></code> are closed-form priority expressions evolved by genetic
+programming on benchmark RCPSP instances. This is the automated design of
+priority rules studied in <span class="bibtex-citation" id="id46">[<a class="reference internal" href="../../index.html#id20" title="J. Luo, M. Vanhoucke, and J. Coelho. Automated design of priority rules for resource-constrained project scheduling problem using surrogate-assisted genetic programming. Swarm and Evolutionary Computation, 2023. doi:10.1016/j.swevo.2023.101339.">21</a>]</span>. All of them are min rules. Their
+inputs are normalized by the network-wide maximum of each quantity:</p>
+<div class="math notranslate nohighlight" id="equation-include-schedulemanagement-priority-rules-34">
+<span class="eqno">(100)<a class="headerlink" href="#equation-include-schedulemanagement-priority-rules-34" title="Link to this equation"></a></span>\[\widehat{ES},\ \widehat{EF},\ \widehat{LS},\ \widehat{LF},\quad
+TPC = \frac{mtp}{\max mtp},\quad TSC = \frac{mts}{\max mts},\quad
+RR,\ AvgRReq,\ MaxRReq,\ MinRReq,\]</div>
+<p>where <span class="math notranslate nohighlight">\(\widehat{ES} = ES / \max ES\)</span> (and similarly for the other CPM
+times), and RR, AvgRReq, MaxRReq, and MinRReq are <code class="docutils literal notranslate"><span class="pre">rr</span></code>, <code class="docutils literal notranslate"><span class="pre">avgrr</span></code>,
+<code class="docutils literal notranslate"><span class="pre">maxrr</span></code>, and <code class="docutils literal notranslate"><span class="pre">minrr</span></code>. For example, <code class="docutils literal notranslate"><span class="pre">gphh_b</span></code> is</p>
+<div class="math notranslate nohighlight" id="equation-include-schedulemanagement-priority-rules-35">
+<span class="eqno">(101)<a class="headerlink" href="#equation-include-schedulemanagement-priority-rules-35" title="Link to this equation"></a></span>\[v = -AvgRReq - \widehat{EF} - \widehat{ES} - \widehat{LF} - 2\widehat{LS}
+    - \max(AvgRReq, TSC) - \min(AvgRReq, -TSC) + \min(\widehat{EF}, \widehat{LS}).\]</div>
+<p>The other expressions are defined in <code class="docutils literal notranslate"><span class="pre">src/CPM/cpm_utils.py</span></code>. The learned
+rules are often better than any single classical rule. Because they were
+trained with the path-count variants <code class="docutils literal notranslate"><span class="pre">mts</span></code> and <code class="docutils literal notranslate"><span class="pre">mtp</span></code>, those variants must
+be kept as their inputs.</p>
+</section>
+<section id="hybrid-rules">
+<h2>Hybrid rules<a class="headerlink" href="#hybrid-rules" title="Link to this heading"></a></h2>
+<p>A hybrid rule combines the raw values of two or more rules
+<span class="bibtex-citation" id="id47">[<a class="reference internal" href="../../index.html#id18" title="R. Nekoueian, T. Servranckx, and M. Vanhoucke. Constructive heuristics for selecting and scheduling alternative subgraphs in resource-constrained projects. Computers &amp; Industrial Engineering, 182:109399, 2023. doi:10.1016/j.cie.2023.109399.">18</a>]</span>. Its key has the form <code class="docutils literal notranslate"><span class="pre">hybrid:&lt;a&gt;+&lt;b&gt;[+&lt;c&gt;...]</span></code>, for
+example <code class="docutils literal notranslate"><span class="pre">hybrid:lrpw+scrr</span></code> or <code class="docutils literal notranslate"><span class="pre">hybrid:lrpw+scrr+ms_l</span></code>. Any static or
+dynamic rule except <code class="docutils literal notranslate"><span class="pre">random</span></code> can be a component.</p>
+<ul>
+<li><p>If all components have the same direction, the values are added,
+<span class="math notranslate nohighlight">\(v(j) = \sum_r v_r(j)\)</span>, and the hybrid uses that direction.</p></li>
+<li><p>If the directions are mixed, the hybrid is a min rule with</p>
+<div class="math notranslate nohighlight" id="equation-include-schedulemanagement-priority-rules-36">
+<span class="eqno">(102)<a class="headerlink" href="#equation-include-schedulemanagement-priority-rules-36" title="Link to this equation"></a></span>\[v(j) = \frac{\sum_{r \in \text{min rules}} v_r(j)}
+            {\sum_{r \in \text{max rules}} v_r(j)} .\]</div>
+<p>A non-positive denominator gives <span class="math notranslate nohighlight">\(+\infty\)</span> (lowest priority).</p>
+</li>
+</ul>
+<p>A hybrid that contains a dynamic component is recomputed at every decision
+time. Because raw values are combined, a component with larger values
+dominates. For example, SCRR (work content) usually outweighs LRPW (hours) in
+<code class="docutils literal notranslate"><span class="pre">hybrid:lrpw+scrr</span></code>. In <span class="bibtex-citation" id="id48">[<a class="reference internal" href="../../index.html#id18" title="R. Nekoueian, T. Servranckx, and M. Vanhoucke. Constructive heuristics for selecting and scheduling alternative subgraphs in resource-constrained projects. Computers &amp; Industrial Engineering, 182:109399, 2023. doi:10.1016/j.cie.2023.109399.">18</a>]</span>, no hybrid beat LRPW alone, but
+adding MSLD improved the weaker components, such as SCRR and MS/L.</p>
+</section>
+<section id="choosing-a-rule">
+<h2>Choosing a rule<a class="headerlink" href="#choosing-a-rule" title="Link to this heading"></a></h2>
+<ul class="simple">
+<li><p>For a single deterministic pass without tuning, start with <code class="docutils literal notranslate"><span class="pre">lf</span></code> (the
+default), <code class="docutils literal notranslate"><span class="pre">mslk</span></code>, or <code class="docutils literal notranslate"><span class="pre">lrpw</span></code>.</p></li>
+<li><p>In the study of <span class="bibtex-citation" id="id49">[<a class="reference internal" href="../../index.html#id18" title="R. Nekoueian, T. Servranckx, and M. Vanhoucke. Constructive heuristics for selecting and scheduling alternative subgraphs in resource-constrained projects. Computers &amp; Industrial Engineering, 182:109399, 2023. doi:10.1016/j.cie.2023.109399.">18</a>]</span>, the best single rules by average
+makespan were LRPW, SCRR, MS/L, MSLD, NONDEP, MTS, and LNRJ, and the worst
+were MAXSP, LFT, and LST. Those results were obtained on instances with
+alternative subgraphs. Results on plain RCPSP instances and on outage data
+can differ, so benchmark the rules on representative schedules before
+choosing one.</p></li>
+<li><p>When schedule quality matters more than speed, run several rules and keep
+the best schedule (multi-pass), or use a metaheuristic seeded with
+rule-based solutions.</p></li>
+<li><p>The dynamic resource-aware rules <code class="docutils literal notranslate"><span class="pre">wcs</span></code>, <code class="docutils literal notranslate"><span class="pre">acs</span></code>, and <code class="docutils literal notranslate"><span class="pre">irsm</span></code> need
+<span class="math notranslate nohighlight">\(O(|D_t|^2)\)</span> feasibility checks per decision. Use them on small and
+medium networks.</p></li>
+</ul>
+</section>
+<section id="quick-reference">
+<h2>Quick reference<a class="headerlink" href="#quick-reference" title="Link to this heading"></a></h2>
+<p>S = static, D = dynamic.</p>
+<table class="docutils align-default">
+<colgroup>
+<col style="width: 38.0%" />
+<col style="width: 30.0%" />
+<col style="width: 18.0%" />
+<col style="width: 14.0%" />
+</colgroup>
+<thead>
+<tr class="row-odd"><th class="head"><p>Keys</p></th>
+<th class="head"><p>Rules</p></th>
+<th class="head"><p>Direction</p></th>
+<th class="head"><p>Type</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">duration</span></code>, <code class="docutils literal notranslate"><span class="pre">lpt</span></code>, <code class="docutils literal notranslate"><span class="pre">act_index</span></code></p></td>
+<td><p>SPT, LPT, N</p></td>
+<td><p>min, max, min</p></td>
+<td><p>S</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">mis</span></code>, <code class="docutils literal notranslate"><span class="pre">lis</span></code></p></td>
+<td><p>MIS, LIS</p></td>
+<td><p>max, min</p></td>
+<td><p>S</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">mts_exact</span></code>, <code class="docutils literal notranslate"><span class="pre">mts</span></code>, <code class="docutils literal notranslate"><span class="pre">lts</span></code></p></td>
+<td><p>MTS, MTS (path count), LTS</p></td>
+<td><p>max, max, min</p></td>
+<td><p>S</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">mtp_exact</span></code>, <code class="docutils literal notranslate"><span class="pre">mtp</span></code>, <code class="docutils literal notranslate"><span class="pre">np</span></code></p></td>
+<td><p>MTP, MTP (path count), NP</p></td>
+<td><p>max, max, min</p></td>
+<td><p>S</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">lfs</span></code>, <code class="docutils literal notranslate"><span class="pre">lnrj</span></code>, <code class="docutils literal notranslate"><span class="pre">lpf</span></code>, <code class="docutils literal notranslate"><span class="pre">ms_l</span></code></p></td>
+<td><p>LFS, LNRJ, LPF, MS/L</p></td>
+<td><p>min, min, max, max</p></td>
+<td><p>S</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">grpw_imm</span></code>, <code class="docutils literal notranslate"><span class="pre">rpw</span></code>, <code class="docutils literal notranslate"><span class="pre">grpw</span></code>, <code class="docutils literal notranslate"><span class="pre">gprpw</span></code>, <code class="docutils literal notranslate"><span class="pre">mtspt</span></code></p></td>
+<td><p>GRPW, RPW, GRPW (LOGOS), GPRPW, MTSPT</p></td>
+<td><p>max</p></td>
+<td><p>S</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">lrpw</span></code>, <code class="docutils literal notranslate"><span class="pre">lrpw_imm</span></code></p></td>
+<td><p>LRPW</p></td>
+<td><p>min</p></td>
+<td><p>S</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">tts_alb</span></code>, <code class="docutils literal notranslate"><span class="pre">sts</span></code>, <code class="docutils literal notranslate"><span class="pre">tssk</span></code></p></td>
+<td><p>TTS, STS, TSSK</p></td>
+<td><p>max</p></td>
+<td><p>S</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">grd</span></code>, <code class="docutils literal notranslate"><span class="pre">srd</span></code>, <code class="docutils literal notranslate"><span class="pre">grr</span></code>, <code class="docutils literal notranslate"><span class="pre">srr</span></code>, <code class="docutils literal notranslate"><span class="pre">trd</span></code></p></td>
+<td><p>GRD, SRD, GRR, SRR, TRD</p></td>
+<td><p>max, min, max, min, min</p></td>
+<td><p>S</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">rr</span></code>, <code class="docutils literal notranslate"><span class="pre">avgrr</span></code>, <code class="docutils literal notranslate"><span class="pre">maxrr</span></code>, <code class="docutils literal notranslate"><span class="pre">minrr</span></code></p></td>
+<td><p>normalized requirement</p></td>
+<td><p>max</p></td>
+<td><p>S</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">trs</span></code>, <code class="docutils literal notranslate"><span class="pre">gcrr</span></code>, <code class="docutils literal notranslate"><span class="pre">scrr</span></code>, <code class="docutils literal notranslate"><span class="pre">wrup</span></code>, <code class="docutils literal notranslate"><span class="pre">wacru</span></code></p></td>
+<td><p>TRS, GCRR, SCRR, WRUP, WACRU</p></td>
+<td><p>min, max, min, max, max</p></td>
+<td><p>S</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">es</span></code>, <code class="docutils literal notranslate"><span class="pre">ef</span></code>, <code class="docutils literal notranslate"><span class="pre">ls</span></code>, <code class="docutils literal notranslate"><span class="pre">lf</span></code>, <code class="docutils literal notranslate"><span class="pre">mslk</span></code></p></td>
+<td><p>EST, EFT, LST, LFT, MSLK</p></td>
+<td><p>min</p></td>
+<td><p>S</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">max_lst</span></code>, <code class="docutils literal notranslate"><span class="pre">max_lft</span></code></p></td>
+<td><p>Max LST, Max LFT</p></td>
+<td><p>max</p></td>
+<td><p>S</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">mehh_8000_b</span></code>, <code class="docutils literal notranslate"><span class="pre">mehh_3375_b</span></code>, <code class="docutils literal notranslate"><span class="pre">mehh_1000_b</span></code>, <code class="docutils literal notranslate"><span class="pre">mehh_125_b</span></code>, <code class="docutils literal notranslate"><span class="pre">gphh_b</span></code></p></td>
+<td><p>learned (GP)</p></td>
+<td><p>min</p></td>
+<td><p>S</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">wcs</span></code>, <code class="docutils literal notranslate"><span class="pre">acs</span></code>, <code class="docutils literal notranslate"><span class="pre">irsm</span></code>, <code class="docutils literal notranslate"><span class="pre">rsm</span></code></p></td>
+<td><p>WCS, ACS, IRSM, RSM</p></td>
+<td><p>min</p></td>
+<td><p>D</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">estd</span></code>, <code class="docutils literal notranslate"><span class="pre">eftd</span></code>, <code class="docutils literal notranslate"><span class="pre">msld</span></code></p></td>
+<td><p>ESTD, EFTD, MSLD</p></td>
+<td><p>min</p></td>
+<td><p>D</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">drd</span></code>, <code class="docutils literal notranslate"><span class="pre">drc</span></code>, <code class="docutils literal notranslate"><span class="pre">drs</span></code>, <code class="docutils literal notranslate"><span class="pre">nondep</span></code></p></td>
+<td><p>DRD, DRC, DRS, NONDEP</p></td>
+<td><p>min</p></td>
+<td><p>D</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">maxsp</span></code></p></td>
+<td><p>MAXSP</p></td>
+<td><p>max</p></td>
+<td><p>D</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">random</span></code></p></td>
+<td><p>RAN</p></td>
+<td><p>n/a</p></td>
+<td><p>n/a</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">hybrid:&lt;a&gt;+&lt;b&gt;[+...]</span></code></p></td>
+<td><p>hybrid</p></td>
+<td><p>sum, or min/max ratio</p></td>
+<td><p>S or D</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">TF_based</span></code>, <code class="docutils literal notranslate"><span class="pre">external</span></code></p></td>
+<td><p>assignment modes</p></td>
+<td><p>higher value first</p></td>
+<td><p>n/a</p></td>
+</tr>
+</tbody>
+</table>
+</section>
+</section>
+
+
+           </div>
+          </div>
+          <footer><div class="rst-footer-buttons" role="navigation" aria-label="Footer">
+        <a href="pert.html" class="btn btn-neutral float-left" title="The Pert Scheduling Class" accesskey="p" rel="prev"><span class="fa fa-arrow-circle-left" aria-hidden="true"></span> Previous</a>
+    </div>
+
+  <hr/>
+
+  <div role="contentinfo">
+    <p>&#169; Copyright Copyright 2020, Battelle Energy Alliance, LLC ALL RIGHTS RESERVED.</p>
+  </div>
+
+  Built with <a href="https://www.sphinx-doc.org/">Sphinx</a> using a
+    <a href="https://github.com/readthedocs/sphinx_rtd_theme">theme</a>
+    provided by <a href="https://readthedocs.org">Read the Docs</a>.
+   
+
+</footer>
+        </div>
+      </div>
+    </section>
+  </div>
+  <script>
+      jQuery(function () {
+          SphinxRtdTheme.Navigation.enable(true);
+      });
+  </script> 
+
+</body>
+</html>
