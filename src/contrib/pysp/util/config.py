@@ -64,6 +64,12 @@ logger = logging.getLogger('pysp')
 #
 class PySPConfigValue(ConfigValue):
     __slots__ = ('ap_group','ap_kwds','ap_args')
+    # Pyomo >= 6.8 lazily swaps a freshly constructed ConfigValue's
+    # __class__ to an "uninitialized" sibling class with the same slot
+    # layout (see pyomo.common.config.UninitializedMixin). That swap
+    # assumes the class has no extra __slots__ beyond ConfigValue's, which
+    # does not hold for this subclass, so disable the lazy-init swap here.
+    _UninitializedClass = None
 
     def __init__(self, *args, **kwds):
         super(PySPConfigValue, self).__init__(*args, **kwds)
@@ -72,10 +78,25 @@ class PySPConfigValue(ConfigValue):
         self.ap_kwds = {}
 
     def __getstate__(self):
+        # Pyomo < 6.8 returns a dict here; Pyomo >= 6.8 returns a list
+        # (see pyomo.common.config.ConfigBase.__getstate__). Support both.
         ans = super(PySPConfigValue, self).__getstate__()
-        for key in PySPConfigValue.__slots__:
-            ans[key] = getattr(self, key)
+        if isinstance(ans, dict):
+            for key in PySPConfigValue.__slots__:
+                ans[key] = getattr(self, key)
+        else:
+            ans = list(ans)
+            ans.extend(getattr(self, key) for key in PySPConfigValue.__slots__)
         return ans
+
+    def __setstate__(self, state):
+        if isinstance(state, dict):
+            super(PySPConfigValue, self).__setstate__(state)
+        else:
+            nbase = len(state) - len(PySPConfigValue.__slots__)
+            super(PySPConfigValue, self).__setstate__(state[:nbase])
+            for key, val in zip(PySPConfigValue.__slots__, state[nbase:]):
+                object.__setattr__(self, key, val)
 
     def __str__(self):
         return ("%s(name=%s)" % (self.__class__.__name__,
@@ -148,7 +169,13 @@ class PySPConfigBlock(ConfigBlock):
     def __setattr__(self, name, value):
         # this is copied from the base class, except the
         # part that replaces '_' with ' ' is removed
-        if name in ConfigBlock._all_slots:
+        #
+        # Pyomo 6.8.2 renamed ConfigDict._all_slots to _reserved_words;
+        # support both so this works across pyomo versions.
+        reserved_words = getattr(ConfigBlock, '_all_slots', None)
+        if reserved_words is None:
+            reserved_words = ConfigBlock._reserved_words
+        if name in reserved_words:
             super(ConfigBlock, self).__setattr__(name, value)
         else:
             ConfigBlock.__setitem__(self, name, value)
@@ -165,7 +192,11 @@ class PySPConfigBlock(ConfigBlock):
             name = _name
         self._data[name]._parent = None
         del self._data[name]
-        self._decl_order.remove(name)
+        # Pyomo 6.8.2 dropped the _decl_order slot (ordering now lives
+        # implicitly in _data); only clean it up when it still exists.
+        if hasattr(self, '_decl_order'):
+            self._decl_order.remove(name)
+        self._declared.discard(name)
 
     #
     # Change more strange default behavior for ConfigBlock
