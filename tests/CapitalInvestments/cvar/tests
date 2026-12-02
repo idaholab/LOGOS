@@ -44,7 +44,14 @@
  [./test_cvar_skp_scenario]
   type  = 'LogosRun'
   input = 'test_cvar_skp_scenario.xml'
-  UnorderedCsv = 'test_cvar_skp_scenario.csv'
+  # The optional items (1-9) have multiple equally-optimal selections for
+  # several scenarios, so which one CBC/the EF solve returns is solver/platform
+  # dependent. Only the objective/summary columns (cvar, expectProfit, nu,
+  # MaxNPV, etc.) and the mandatory items (10-16, always selected by a
+  # constraint) are checked; the optional item columns are excluded via
+  # ignored_columns.
+  csv = 'test_cvar_skp_scenario.csv'
+  ignored_columns = '1 2 3 4 5 6 7 8 9'
   skip_if_OS = windows
  [../]
 
