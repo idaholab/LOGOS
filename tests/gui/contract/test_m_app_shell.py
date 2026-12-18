@@ -173,6 +173,64 @@ class TestShapingHelpers:
                            "demand": 2, "available": 4}
         assert rows[2]["skill"] == "ELECTRICIAN" and rows[2]["demand"] == 0
 
+    # --- Project-page resource SUPPLY series (input side, availability only) -------------
+    @staticmethod
+    def _supply_payload():
+        """A minimal INPUT payload: one renewable pool with a gap between two windows, one
+        consumable with a single restock, and one restock-free consumable."""
+        return {
+            "outage": {"start_date": "2025-01-01"},
+            "resources": [
+                {"skill_type": "MECH", "availability_periods": [
+                    {"start_date": "2025-01-01T00:00:00", "end_date": "2025-01-02T00:00:00",
+                     "available_count": 3},
+                    {"start_date": "2025-01-03T00:00:00", "end_date": "2025-01-04T00:00:00",
+                     "available_count": 2}]},
+            ],
+            "consumables": [
+                {"item_id": "N2", "total_quantity": 100.0,
+                 "restocks": [{"delivery_hour": 48.0, "quantity": 50.0}]},
+                {"item_id": "OIL", "total_quantity": 20.0},
+            ],
+        }
+
+    def test_supply_series_empty_when_no_pools_or_consumables(self):
+        """A plan with neither pools nor consumables yields ``[]`` from both builders — the render
+        helper then shows a caption, not an empty chart."""
+        bare = {"outage": {"start_date": "2025-01-01"}}
+        assert app_main._resource_supply_series(bare) == []
+        assert app_main._consumable_supply_series(bare) == []
+
+    def test_resource_supply_is_a_step_profile_with_gaps_at_zero(self):
+        """Renewable availability maps to a step (hv) profile in hours-from-start: the level over
+        each interval is the summed ``available_count`` of the covering windows, a gap between
+        windows sits at 0, and the final step is closed flat at the last window end."""
+        series = app_main._resource_supply_series(self._supply_payload())
+        assert len(series) == 1
+        s = series[0]
+        assert s["skill_type"] == "MECH"
+        # window1 [0,24)=3 ; gap [24,48)=0 ; window2 [48,72)=2 ; close held to 72
+        assert s["hours"] == [0.0, 24.0, 48.0, 72.0]
+        assert s["counts"] == [3.0, 0.0, 2.0, 2.0]
+
+    def test_consumable_supply_steps_up_at_each_restock(self):
+        """Consumable supply starts at ``total_quantity`` on hour 0 and steps UP by each restock's
+        quantity at its ``delivery_hour``, then extends flat to the shared horizon."""
+        series = app_main._consumable_supply_series(self._supply_payload())
+        n2 = {s["item_id"]: s for s in series}["N2"]
+        assert n2["hours"][0] == 0.0 and n2["quantities"][0] == 100.0
+        assert n2["hours"][1] == 48.0 and n2["quantities"][1] == 150.0
+        # extended flat to the shared horizon (latest availability end = 72h)
+        assert n2["hours"][-1] == 72.0 and n2["quantities"][-1] == 150.0
+
+    def test_restock_free_consumable_is_a_flat_line_to_horizon(self):
+        """A consumable with no restocks is a constant supply — a flat line at ``total_quantity``
+        spanning [0, horizon] so it still draws."""
+        series = app_main._consumable_supply_series(self._supply_payload())
+        oil = {s["item_id"]: s for s in series}["OIL"]
+        assert oil["quantities"] == [20.0, 20.0]
+        assert oil["hours"][0] == 0.0 and oil["hours"][-1] == 72.0
+
     def test_disposition_rows_are_the_six_indicators(self, run_result):
         rows = app_main._disposition_rows(run_result.disposition)
         assert len(rows) == 6
@@ -238,6 +296,346 @@ class TestShapingHelpers:
         assert app_main._evaluation_weights(1.0, 9.0, 0.3, 2.0) is not None   # β
         assert app_main._evaluation_weights(1.0, 0.5, 9.0, 2.0) is not None   # γ
         assert app_main._evaluation_weights(1.0, 0.5, 0.3, 9.0) is not None   # δ
+
+
+class TestClockSurfacing:
+    """Wall-clock / calendar surfacing (Increment 1): the streamlit-free builders that ADD a
+    human-facing calendar reading ALONGSIDE the canonical "hours since project start". Each is
+    anchored at a project-start ``datetime`` (``outage.start_date`` is date-only → hour 0 is
+    midnight) and must degrade cleanly when there is no anchor. The ``_render_*`` wrappers that
+    consume them are the only ``st.*`` sites."""
+
+    START = datetime(2025, 1, 1, tzinfo=timezone.utc)
+
+    def test_hours_to_datetime_and_fmt_clock(self):
+        """The domain primitive returns a tz-aware instant; ``_fmt_clock`` renders it as
+        ``"YYYY-MM-DD HH:MM"`` (hour 54 = day 3 at 06:00)."""
+        from prismGui.domain.serialization import hours_to_datetime
+        assert hours_to_datetime(0.0, self.START) == self.START
+        assert hours_to_datetime(54.0, self.START) == datetime(2025, 1, 3, 6, 0, tzinfo=timezone.utc)
+        assert app_main._fmt_clock(0.0, self.START) == "2025-01-01 00:00"
+        assert app_main._fmt_clock(54.0, self.START) == "2025-01-03 06:00"
+
+    def test_fmt_clock_empty_on_missing_input(self):
+        """A ``None`` hour (unscheduled) or a ``None`` anchor (un-anchored payload) → ``""`` so a
+        caller can drop it into a caption/cell unconditionally."""
+        assert app_main._fmt_clock(None, self.START) == ""
+        assert app_main._fmt_clock(12.0, None) == ""
+
+    def test_date_ticks_day_aligned_for_multiday_span(self):
+        """A span of ≥ 2 days gets ticks at calendar midnights labelled ``MM-DD`` (hour 0 =
+        midnight, so the boundaries fall on the 24 h grid)."""
+        t = app_main._date_ticks(self.START, 0.0, 100.0)
+        assert t["vals"] == [0.0, 24.0, 48.0, 72.0, 96.0]
+        assert t["text"] == ["01-01", "01-02", "01-03", "01-04", "01-05"]
+
+    def test_date_ticks_subday_for_short_span(self):
+        """A span < 2 days drops to sub-day ticks whose labels carry a clock (``MM-DD HH:MM``)."""
+        t = app_main._date_ticks(self.START, 0.0, 12.0)
+        assert t["vals"]                                   # non-empty
+        assert all(":" in s for s in t["text"])            # every label has a clock component
+        assert all(0.0 <= v <= 12.0 for v in t["vals"])
+
+    def test_date_ticks_thin_to_max_ticks(self):
+        """A long horizon thins to ≤ ``max_ticks`` by widening the day stride."""
+        t = app_main._date_ticks(self.START, 0.0, 1000.0, max_ticks=12)
+        assert 0 < len(t["vals"]) <= 12
+
+    def test_date_ticks_empty_without_anchor_or_span(self):
+        """No anchor, or a degenerate (zero/negative) span → empty; the caller keeps bare hours."""
+        assert app_main._date_ticks(None, 0.0, 100.0) == {"vals": [], "text": []}
+        assert app_main._date_ticks(self.START, 5.0, 5.0) == {"vals": [], "text": []}
+
+    def test_day_bands_alternating_calendar_days_when_24h(self):
+        """Continuous ops (``working_hours_per_day`` = 24): alternating calendar-day stripes and
+        NO night bands."""
+        bands = app_main._day_bands(self.START, 0.0, 48.0, 24.0)
+        days = [b for b in bands if b["kind"] in ("day_even", "day_odd")]
+        assert [(b["x0"], b["x1"]) for b in days] == [(0.0, 24.0), (24.0, 48.0)]
+        assert days[0]["kind"] != days[1]["kind"]          # adjacent days alternate
+        assert not any(b["kind"] == "night" for b in bands)
+
+    def test_day_bands_night_shading_when_sub_24h(self):
+        """A 12 h day shift starting 06:00 leaves the off-shift complement as CONTINUOUS nights
+        crossing midnight: [0,6), [18,30), [42,48)."""
+        bands = app_main._day_bands(self.START, 0.0, 48.0, 12.0, shift_start_hour=6.0)
+        nights = [(b["x0"], b["x1"]) for b in bands if b["kind"] == "night"]
+        assert nights == [(0.0, 6.0), (18.0, 30.0), (42.0, 48.0)]
+
+    def test_day_bands_empty_without_anchor(self):
+        assert app_main._day_bands(None, 0.0, 48.0, 24.0) == []
+
+    def test_schedule_csv_date_columns_additive(self, run_result):
+        """Default (no anchor) keeps the historical columns byte-for-byte; passing a start inserts
+        wall-clock ``start`` / ``end`` columns beside the hour offsets."""
+        plain = app_main._schedule_csv(run_result.schedule)
+        header0 = plain.splitlines()[0].split(",")
+        assert "start" not in header0 and "end" not in header0
+        assert header0[:3] == ["task_id", "start_hour", "end_hour"]
+
+        dated = app_main._schedule_csv(run_result.schedule, self.START)
+        header1 = dated.splitlines()[0].split(",")
+        assert header1[:5] == ["task_id", "start_hour", "start", "end_hour", "end"]
+        # the first data row (activity A, start hour 0) carries the formatted instant
+        row1 = dated.splitlines()[1].split(",")
+        assert row1[2] == "2025-01-01 00:00"
+
+    # ---- Increment-2a: the row/graph builders that gained ``start=None`` -------------------------
+    # The contract for every 2a builder (the instants-vs-spans discipline): with no anchor the output
+    # is byte-identical to today's; WITH an anchor exactly the expected wall-clock companion field(s)
+    # are ADDED next to the datable instant(s), every pre-existing cell is untouched, and span/rate
+    # cells never gain a companion. ``_assert_additive`` proves all three at once, row-for-row.
+
+    @staticmethod
+    def _assert_additive(plain, dated, new_keys):
+        """``plain`` (no start) and ``dated`` (start given) are the same rows in the same order;
+        ``dated`` adds EXACTLY ``new_keys`` per row and leaves every original cell byte-identical."""
+        assert len(plain) == len(dated)
+        for p, d in zip(plain, dated):
+            assert set(d) - set(p) == set(new_keys)   # only the expected companions were added
+            assert set(p) - set(d) == set()           # nothing was dropped
+            for k in p:
+                assert d[k] == p[k]                    # every historical cell is untouched
+
+    def test_gantt_rows_date_companions_additive(self, run_result):
+        """``_gantt_rows`` adds ``start_clock``/``end_clock`` beside the two instant columns; A
+        (0→4 h) reads midnight → 04:00 on the anchor day."""
+        plain = app_main._gantt_rows(run_result.schedule)
+        dated = app_main._gantt_rows(run_result.schedule, start=self.START)
+        self._assert_additive(plain, dated, {"start_clock", "end_clock"})
+        assert dated[0]["start_clock"] == "2025-01-01 00:00"
+        assert dated[0]["end_clock"] == "2025-01-01 04:00"
+
+    def test_multi_gantt_rows_threads_start(self, run_result):
+        """``_multi_gantt_rows`` threads the anchor through to ``_gantt_rows`` — same two companions,
+        same additive contract, across the labeled runs."""
+        labeled = [("run-1", run_result)]
+        plain = app_main._multi_gantt_rows(labeled)
+        dated = app_main._multi_gantt_rows(labeled, start=self.START)
+        self._assert_additive(plain, dated, {"start_clock", "end_clock"})
+
+    def test_makespan_bar_rows_finish_companions_additive(self, run_result):
+        """``_makespan_bar_rows`` dates the two finish instants (``makespan_clock`` /
+        ``cpm_lower_bound_clock``); the optimism gap (a span) gains nothing."""
+        labeled = [("run-1", run_result)]
+        plain = app_main._makespan_bar_rows(labeled)
+        dated = app_main._makespan_bar_rows(labeled, start=self.START)
+        self._assert_additive(plain, dated, {"makespan_clock", "cpm_lower_bound_clock"})
+        assert dated[0]["makespan_clock"] == app_main._fmt_clock(10.0, self.START)
+        assert dated[0]["cpm_lower_bound_clock"] == app_main._fmt_clock(10.0, self.START)
+
+    def test_comparison_rows_finish_companions_additive(self):
+        """``_comparison_rows`` adds a finish-date beside makespan (``makespan_finish``) and the CPM
+        floor (``cpm_floor_finish``); a FAILED run (no schedule) carries ``""`` for both, never None."""
+        results, labels, _disp, _scn = TestRunComparison()._make()
+        plain = app_main._comparison_rows(results, labels, {})
+        dated = app_main._comparison_rows(results, labels, {}, start=self.START)
+        self._assert_additive(plain, dated, {"makespan_finish", "cpm_floor_finish"})
+        by = {r["run_id"]: r for r in dated}
+        assert by["run-base"]["makespan_finish"] == app_main._fmt_clock(10.0, self.START)
+        assert by["run-base"]["cpm_floor_finish"] == app_main._fmt_clock(8.0, self.START)
+        assert by["run-fail"]["makespan_finish"] == ""       # schedule None → blank, not a crash
+
+    def test_augmentation_delta_only_finish_metric_is_dated(self):
+        """``_augmentation_delta`` adds ``before_finish``/``after_finish`` on every row, but only the
+        ``makespan_hours`` row (a finish instant) is dated — the optimism-gap and fitness rows (a span
+        and a rate) stay ``""``. This is the instants-vs-spans rule at the row level."""
+        before = TestRunAugmentation._run("before", 85.0, 20.0, composite=0.5)
+        after = TestRunAugmentation._run("after", 71.0, 6.0, composite=0.75)
+        plain = app_main._augmentation_delta(before, after)
+        dated = app_main._augmentation_delta(before, after, start=self.START)
+        self._assert_additive(plain, dated, {"before_finish", "after_finish"})
+        by = {r["metric"]: r for r in dated}
+        assert by["makespan_hours"]["before_finish"] == app_main._fmt_clock(85.0, self.START)
+        assert by["makespan_hours"]["after_finish"] == app_main._fmt_clock(71.0, self.START)
+        assert by["optimism_gap_hours"]["before_finish"] == ""   # a span → never dated
+        assert by["fitness_composite"]["after_finish"] == ""     # a rate → never dated
+
+    def test_sweep_rows_finish_companion_additive(self):
+        """``_sweep_rows`` adds a single ``makespan_finish`` companion; Δ-vs-best (a span) stays hours."""
+        results = [TestRunAugmentation._run("r-lf", 85.0, 20.0),
+                   TestRunAugmentation._run("r-ls", 71.0, 6.0)]
+        labels = {"r-lf": "lf", "r-ls": "ls"}
+        plain = app_main._sweep_rows(results, labels, {})
+        dated = app_main._sweep_rows(results, labels, {}, start=self.START)
+        self._assert_additive(plain, dated, {"makespan_finish"})
+        by = {r["priority_rule"]: r for r in dated}
+        assert by["ls"]["makespan_finish"] == app_main._fmt_clock(71.0, self.START)
+
+    def test_replan_diff_instant_companions_additive(self):
+        """``_replan_diff`` dates the four schedule instants (orig/new start/end); the per-task Δs and
+        the summary counts (spans / tallies) are untouched."""
+        act, sched = TestReplanDiff._act, TestReplanDiff._sched
+        original = sched([act("F", 10.0, 20.0), act("T", 40.0, 50.0)])
+        replan = sched([act("F", 10.0, 20.0), act("T", 45.0, 55.0)])
+        plain = app_main._replan_diff(original, replan, 30.0)
+        dated = app_main._replan_diff(original, replan, 30.0, start=self.START)
+        self._assert_additive(
+            plain["rows"], dated["rows"],
+            {"orig_start_clock", "orig_end_clock", "new_start_clock", "new_end_clock"})
+        # every non-row entry (the counts + as-of hour) is identical with or without the anchor
+        assert ({k: v for k, v in plain.items() if k != "rows"}
+                == {k: v for k, v in dated.items() if k != "rows"})
+        by = {r["task_id"]: r for r in dated["rows"]}
+        assert by["T"]["orig_start_clock"] == app_main._fmt_clock(40.0, self.START)
+        assert by["T"]["new_start_clock"] == app_main._fmt_clock(45.0, self.START)
+
+    def test_window_preflight_date_companions_additive(self):
+        """``_window_preflight`` dates start/end and the best-window bounds, and renders a
+        ``windows_clock`` string mirroring the bare-hours ``windows``; miss edges (spans) stay hours."""
+        W = TestWindowPreflight
+        sched = W._sched([W._act("A", start=10.0, end=40.0)])
+        payload = W._payload({"A": [(0.0, 48.0)]})
+        plain = app_main._window_preflight(payload, sched)
+        dated = app_main._window_preflight(payload, sched, start=self.START)
+        self._assert_additive(
+            plain["rows"], dated["rows"],
+            {"start_clock", "end_clock", "best_earliest_clock", "best_latest_clock", "windows_clock"})
+        assert ({k: v for k, v in plain.items() if k != "rows"}
+                == {k: v for k, v in dated.items() if k != "rows"})
+        row = dated["rows"][0]
+        assert row["start_clock"] == app_main._fmt_clock(10.0, self.START)
+        assert row["best_earliest_clock"] == app_main._fmt_clock(0.0, self.START)
+        # the windows string carries both bound dates, bracketed like the bare-hours form
+        assert row["windows_clock"].startswith("[") and row["windows_clock"].endswith("]")
+        assert app_main._fmt_clock(0.0, self.START) in row["windows_clock"]
+        assert app_main._fmt_clock(48.0, self.START) in row["windows_clock"]
+
+    def test_task_neighbors_date_companions_additive(self, baseline, run_result):
+        """``_task_neighbors`` dates the predecessor finish + FS-ready and the successor start; lag /
+        slack / TF (spans) stay hours. (baseline A→B: A ends 4, B starts 4.)"""
+        raw = json.loads(baseline.raw_snapshot)["payload"]
+        plain_b = app_main._task_neighbors(raw, run_result.schedule, "B")
+        dated_b = app_main._task_neighbors(raw, run_result.schedule, "B", start=self.START)
+        self._assert_additive(
+            plain_b["predecessors"], dated_b["predecessors"], {"end_clock", "fs_ready_clock"})
+        assert dated_b["predecessors"][0]["end_clock"] == app_main._fmt_clock(4.0, self.START)
+        assert dated_b["predecessors"][0]["fs_ready_clock"] == app_main._fmt_clock(4.0, self.START)
+        plain_a = app_main._task_neighbors(raw, run_result.schedule, "A")
+        dated_a = app_main._task_neighbors(raw, run_result.schedule, "A", start=self.START)
+        self._assert_additive(plain_a["successors"], dated_a["successors"], {"start_clock"})
+        assert dated_a["successors"][0]["start_clock"] == app_main._fmt_clock(4.0, self.START)
+
+    def test_activity_graph_enriched_node_date_companions_additive(self, baseline):
+        """``_activity_graph_enriched`` dates each SCHEDULED node's start/end/ES/LS (four companions);
+        slack (a span) stays hours. Checked on a non-schedule layer so ``x_ticks`` is unaffected."""
+        raw = json.loads(baseline.raw_snapshot)["payload"]
+        sched = TestActivityGraphEnriched._schedule()
+        plain = app_main._activity_graph_enriched(raw, sched, layer_by="es")
+        dated = app_main._activity_graph_enriched(raw, sched, layer_by="es", start=self.START)
+        self._assert_additive(
+            plain["nodes"], dated["nodes"],
+            {"start_clock", "end_clock", "es_clock", "ls_clock"})
+        by = {n["id"]: n for n in dated["nodes"]}
+        assert by["A"]["start_clock"] == app_main._fmt_clock(0.0, self.START)
+        assert by["B"]["es_clock"] == app_main._fmt_clock(4.0, self.START)
+
+    def test_activity_graph_enriched_schedule_ticks_dated_in_place(self, baseline):
+        """The schedule-layout axis is ORDINAL-remapped, so it can't route through ``_date_ticks``: the
+        tick VALUES (ordinal columns) are unchanged and only the tick TEXT becomes calendar (compact
+        ``MM-DD HH:MM``). Distinct starts 0 h and 4 h → ``"01-01 00:00"`` / ``"01-01 04:00"``."""
+        raw = json.loads(baseline.raw_snapshot)["payload"]
+        sched = TestActivityGraphEnriched._schedule()
+        plain = app_main._activity_graph_enriched(raw, sched, layer_by="schedule")
+        dated = app_main._activity_graph_enriched(raw, sched, layer_by="schedule", start=self.START)
+        assert dated["x_ticks"]["vals"] == plain["x_ticks"]["vals"]      # ordinal columns unchanged
+        assert plain["x_ticks"]["text"] == ["0", "4"]                    # bare hours today
+        assert dated["x_ticks"]["text"] == ["01-01 00:00", "01-01 04:00"]
+
+    def test_dag_hover_dates_instants_not_spans(self):
+        """``_dag_hover`` renders the wall-clock companion inline (``42h (date)``) for the datable ES/
+        LS/start/end, but slack — a span — stays a bare hour with NO parenthetical date (the fix for
+        the old misleading ``(wall-clock)`` tag beside a bare hour)."""
+        node = {
+            "id": "T1", "scheduled": True,        # else _dag_hover takes the structural fallback
+            "es_hours": 4.0, "es_clock": "2025-01-01 04:00",
+            "ls_hours": 6.0, "ls_clock": "2025-01-01 06:00",
+            "cpm_slack_hours": 2.0,
+            "start_hour": 4.0, "start_clock": "2025-01-01 04:00",
+            "end_hour": 10.0, "end_clock": "2025-01-01 10:00",
+        }
+        text = app_main._dag_hover(node)
+        assert "4h (2025-01-01 04:00)" in text          # instant carries its date inline
+        assert "10h (2025-01-01 10:00)" in text
+        assert "slack: 2h" in text and "slack: 2h (" not in text   # span: bare hour, no date
+
+    def test_window_label_dated_companion_additive(self):
+        """``_window_label`` (the one pure 2b builder, re-exported from the replan page): ``start=None``
+        reproduces the bare-hours string byte-for-byte; a ``start`` anchor appends a wall-clock
+        companion in parentheses (from/until are datable instants) while keeping the hours as the
+        literal prefix — additive, never replacing."""
+        # Byte-identical without an anchor — open-ended and bounded, default and explicit None.
+        assert app_main._window_label(6.0, None) == "from hour 6"
+        assert app_main._window_label(6.0, 30.0) == "from hour 6 until 30"
+        assert app_main._window_label(6.0, None, start=None) == "from hour 6"
+        assert app_main._window_label(6.0, 30.0, start=None) == "from hour 6 until 30"
+        # Anchored: hours kept verbatim as the prefix, wall-clock appended in parentheses.
+        open_txt = app_main._window_label(6.0, None, start=self.START)
+        assert open_txt == "from hour 6 (from 2025-01-01 06:00)"
+        assert open_txt.startswith("from hour 6")
+        bounded_txt = app_main._window_label(6.0, 30.0, start=self.START)
+        assert bounded_txt == "from hour 6 until 30 (2025-01-01 06:00 – 2025-01-02 06:00)"
+        assert bounded_txt.startswith("from hour 6 until 30")
+
+    # ---- Increment-2c: scenario-overlay detail strings (scenario_model) --------------------------
+    # The Replan draft's "staged changes" list and the Scenarios overlay diff both read
+    # ``_scenario_change_lines`` → the per-family formatters. Period from/until (via ``_window_text``)
+    # and a hold-point release hour ARE datable instants; a duration/lag is a SPAN and stays bare.
+    # ``start=None`` must reproduce the historical detail strings byte-for-byte (equality-preserving).
+
+    def test_window_text_dated_companion_additive(self):
+        """``_window_text`` (the period-delta window shared by the skill/equipment/location
+        formatters): ``start=None`` is byte-identical to today; a ``start`` anchor appends the
+        wall-clock companion in parentheses (from/until are datable) — open-ended and bounded."""
+        assert app_main._window_text(24.0, None) == "from 24h"
+        assert app_main._window_text(24.0, 72.0) == "from 24h until 72h"
+        assert app_main._window_text(24.0, None, start=None) == "from 24h"
+        assert app_main._window_text(24.0, 72.0, start=None) == "from 24h until 72h"
+        # Anchored: hours kept verbatim as the prefix, wall-clock appended in parentheses.
+        assert app_main._window_text(24.0, None, start=self.START) == \
+            "from 24h (from 2025-01-02 00:00)"
+        assert app_main._window_text(24.0, 72.0, start=self.START) == \
+            "from 24h until 72h (2025-01-02 00:00 – 2025-01-04 00:00)"
+
+    def _instants_and_span(self) -> Scenario:
+        """A scenario mixing two datable instants (a skill window + a hold-point release) with one
+        span (a duration override) — the minimal fixture that exercises the instants-vs-spans split
+        in the detail formatters. Values need not be materialize-valid; only fields are read."""
+        return Scenario(
+            scenario_id="scn-clock", base_plan_id="p", base_plan_hash="h",
+            duration_overrides=(DurationOverride("T2", 10.0),),
+            resource_changes=(ResourceChange("MECH", 24.0, 1, to_hour=72.0),),
+            hold_point_release_overrides=(HoldPointReleaseOverride("T1", 48.0),))
+
+    def test_change_lines_dates_instants_leaves_spans_bare(self):
+        """With a ``start`` anchor the skill-window and hold-point-release details gain a wall-clock
+        companion, while the duration (a span) stays bare hours; ``start=None`` reproduces every
+        detail string byte-for-byte."""
+        scn = self._instants_and_span()
+        bare = dict(app_main._scenario_change_lines(scn))
+        assert bare == dict(app_main._scenario_change_lines(scn, start=None))   # default == None
+        assert bare["skill"] == "MECH → 1 from 24h until 72h"
+        assert bare["hold-point release"] == "T1 release @ 48h"
+        assert bare["duration"] == "T2 → 10h"
+
+        dated = dict(app_main._scenario_change_lines(scn, start=self.START))
+        # datable instants gain the parenthetical companion, hours kept as the literal prefix
+        assert dated["skill"] == "MECH → 1 from 24h until 72h (2025-01-02 00:00 – 2025-01-04 00:00)"
+        assert dated["hold-point release"] == "T1 release @ 48h (2025-01-03 00:00)"
+        # the span is untouched — no date appended
+        assert dated["duration"] == "T2 → 10h"
+
+    def test_diff_threads_start_and_preserves_equality(self):
+        """``_scenario_diff`` dates both sides with the SAME anchor before the set-union, so an
+        identical delta still coincides (both flags True) rather than splitting into two dated rows,
+        and the surfaced ``detail`` carries the wall-clock companion."""
+        scn = self._instants_and_span()
+        other = dataclasses.replace(scn, scenario_id="scn-clock-b")   # same deltas, new identity
+        rows = app_main._scenario_diff(scn, other, start=self.START)
+        assert rows and all(r["in_a"] and r["in_b"] for r in rows)    # equality preserved when dated
+        detail = {r["family"]: r["detail"] for r in rows}
+        assert detail["hold-point release"] == "T1 release @ 48h (2025-01-03 00:00)"
+        assert detail["duration"] == "T2 → 10h"                       # span stays bare in the diff too
 
 
 class TestEditorFormBuilders:
@@ -1950,11 +2348,12 @@ class TestActivityGraphEnriched:
                    app_main._activity_graph_enriched(raw, self._schedule(), layer_by="topo")["nodes"]}
         assert by_topo["B"]["x"] == by_topo["B"]["depth"]              # x = longest-path depth
 
-    def test_layer_by_schedule_x_start_hour_y_float_band(self, baseline):
+    def test_layer_by_schedule_x_start_hour_y_spine_distance(self, baseline):
         """The default ``schedule`` layout puts start time on x (as EVENLY-SPACED ordinal columns —
-        the true hour rides on ``x_value``) and the FLOAT CLASS on y as bands: critical anchors the
-        centre spine (y=0); a positive-float task sits in a band above it (y strictly greater). This
-        is the layout that spreads the equal-ES left-hand pile along start order and rows by color."""
+        the true hour rides on ``x_value``) and DISTANCE FROM THE CONSTRAINED SPINE on y: the
+        constrained/CPM-critical A anchors the centre spine (y=0); the off-chain B fans above it
+        (y strictly greater). This is the layout that spreads the equal-ES left-hand pile along
+        start order."""
         raw = json.loads(baseline.raw_snapshot)["payload"]
         data = app_main._activity_graph_enriched(raw, self._schedule(), layer_by="schedule")
         by_id = {n["id"]: n for n in data["nodes"]}
@@ -1962,11 +2361,94 @@ class TestActivityGraphEnriched:
         assert by_id["A"]["x"] == 0.0 and by_id["B"]["x"] == 1.0
         # …while the TRUE start hour is preserved on x_value (0h and 4h) for hover / tick labels.
         assert by_id["A"]["x_value"] == 0.0 and by_id["B"]["x_value"] == 4.0
-        assert by_id["A"]["y"] == 0.0                                  # critical → centre spine
-        assert by_id["B"]["y"] > by_id["A"]["y"]                       # positive-float band above
+        assert by_id["A"]["y"] == 0.0                                  # constrained → centre spine
+        assert by_id["B"]["y"] > by_id["A"]["y"]                       # off-chain → band above
         # Ordinal columns are 0..k-1 and the tick map carries the real hours back.
         assert data["x_columns"] == [0.0, 1.0]
         assert dict(zip(data["x_ticks"]["vals"], data["x_ticks"]["text"])) == {0.0: "0", 1.0: "4"}
+
+    def test_spine_is_chain_membership_not_float_class(self, baseline):
+        """The spine (y=0) is CHAIN MEMBERSHIP — ``cpm_critical`` OR ``on_constrained_chain`` — NOT
+        float class. A task on the CPM (logical) path that carries resource slack (a non-``critical``
+        float class) therefore STILL sits on the spine, so the gold line reads straight and never
+        weaves between float bands (the old schedule-band behaviour). Checked for both a zero-float
+        and a positive-float CPM-critical task."""
+        raw = json.loads(baseline.raw_snapshot)["payload"]
+        for fc, tf in ((classify_float(0.0, False), 0.0), (classify_float(9.0, False), 9.0)):
+            # A is on the CPM path (cpm_critical_path=("A",)) but OFF the constrained chain and NOT
+            # critical-classed — the weave case. It must still land on the spine.
+            a = ScheduledActivityDTO(
+                task_id="A", start_hour=0.0, end_hour=4.0, duration=4.0, delay_hours=0.0,
+                on_constrained_chain=False, float_class=fc, tf_actual_hours=tf,
+                es_hours=0.0, ls_hours=0.0, cpm_slack_hours=0.0)
+            sched = ScheduleDTO(makespan_hours=4.0, cpm_lower_bound_hours=4.0, optimism_gap_hours=0.0,
+                                activities=(a,), constrained_chain=(), cpm_critical_path=("A",))
+            by_id = {n["id"]: n for n in
+                     app_main._activity_graph_enriched(raw, sched, layer_by="es")["nodes"]}
+            assert by_id["A"]["cpm_critical"] is True and by_id["A"]["float_class"] != "critical"
+            assert by_id["A"]["y"] == 0.0                              # on the spine regardless of float
+
+    def test_lone_off_chain_node_leaves_the_spine(self, baseline):
+        """The core bug fix: in a NON-schedule layout an off-chain node ALONE in its x-column used to
+        fall to ``y=0`` (the old per-column fan pinned the sole node to the centre) and read as if it
+        were on the critical spine. Now the spine is chain membership, so a lone off-chain task sits
+        OFF it (``y != 0``) while the constrained A stays on it."""
+        raw = json.loads(baseline.raw_snapshot)["payload"]
+        by_id = {n["id"]: n for n in
+                 app_main._activity_graph_enriched(raw, self._schedule(), layer_by="es")["nodes"]}
+        assert by_id["A"]["y"] == 0.0                                  # constrained/CPM → spine
+        assert by_id["B"]["on_constrained_chain"] is False and by_id["B"]["cpm_critical"] is False
+        assert by_id["B"]["y"] != 0.0                                  # off-chain → off the spine
+
+    @staticmethod
+    def _raw_tasks(ids):
+        """A minimal raw tree of independent tasks (no edges → all share depth 0 / one topo column)."""
+        return {"tasks": [{"task_id": i, "duration": 1, "successors": []} for i in ids]}
+
+    def test_off_spine_nodes_ordered_by_closeness_to_the_chain(self):
+        """Off-spine SCHEDULED tasks fan ABOVE the spine ordered by ACTUAL total float: a near-critical
+        task (small ``tf_actual``) sits STRICTLY nearer the spine than a slack-rich one — the requested
+        "distribute vertically by how close each activity is to the constrained path"."""
+        raw = self._raw_tasks(["S", "P", "Q"])
+        s = ScheduledActivityDTO(task_id="S", start_hour=0.0, end_hour=1.0, duration=1.0,
+                                 delay_hours=0.0, on_constrained_chain=True,
+                                 float_class=classify_float(0.0, True), tf_actual_hours=0.0,
+                                 es_hours=0.0, ls_hours=0.0, cpm_slack_hours=0.0)
+        p = ScheduledActivityDTO(task_id="P", start_hour=0.0, end_hour=1.0, duration=1.0,
+                                 delay_hours=0.0, on_constrained_chain=False,
+                                 float_class=classify_float(0.0, False), tf_actual_hours=0.0,
+                                 es_hours=0.0, ls_hours=0.0, cpm_slack_hours=0.0)
+        q = ScheduledActivityDTO(task_id="Q", start_hour=0.0, end_hour=1.0, duration=1.0,
+                                 delay_hours=0.0, on_constrained_chain=False,
+                                 float_class=classify_float(200.0, False), tf_actual_hours=200.0,
+                                 es_hours=0.0, ls_hours=200.0, cpm_slack_hours=200.0)
+        sched = ScheduleDTO(makespan_hours=1.0, cpm_lower_bound_hours=1.0, optimism_gap_hours=0.0,
+                            activities=(s, p, q), constrained_chain=("S",), cpm_critical_path=("S",))
+        by_id = {n["id"]: n for n in
+                 app_main._activity_graph_enriched(raw, sched, layer_by="topo")["nodes"]}
+        assert by_id["S"]["y"] == 0.0                                  # spine
+        # P (tf=0, near-critical) sits strictly closer to the spine than Q (tf=200, slack-rich).
+        assert abs(by_id["P"]["y"]) < abs(by_id["Q"]["y"])
+        assert by_id["P"]["y"] > 0.0 and by_id["Q"]["y"] > 0.0         # both ABOVE the spine
+
+    def test_no_two_nodes_share_a_point(self):
+        """De-overlap guarantee: nodes crowded into ONE x-column (here five tasks all starting at hour
+        0, across the spine and two slack tiers) still get DISTINCT ``(x, y)`` — the (band, column) fan
+        spaces co-located peers so no two markers land on top of each other."""
+        raw = self._raw_tasks(["T0", "T1", "T2", "T3", "T4"])
+
+        def _act(tid, chain, tf):
+            return ScheduledActivityDTO(
+                task_id=tid, start_hour=0.0, end_hour=1.0, duration=1.0, delay_hours=0.0,
+                on_constrained_chain=chain, float_class=classify_float(tf, chain),
+                tf_actual_hours=tf, es_hours=0.0, ls_hours=tf, cpm_slack_hours=tf)
+        acts = (_act("T0", True, 0.0), _act("T1", False, 0.0), _act("T2", False, 0.0),
+                _act("T3", False, 100.0), _act("T4", False, 100.0))
+        sched = ScheduleDTO(makespan_hours=1.0, cpm_lower_bound_hours=1.0, optimism_gap_hours=0.0,
+                            activities=acts, constrained_chain=("T0",), cpm_critical_path=("T0",))
+        nodes = app_main._activity_graph_enriched(raw, sched, layer_by="schedule")["nodes"]
+        points = {(round(n["x"], 6), round(n["y"], 6)) for n in nodes}
+        assert len(points) == len(nodes)                              # every marker at a distinct point
 
     def test_layer_by_es_keeps_proportional_time_no_ordinal_remap(self, baseline):
         """Only ``schedule`` remaps x to even ordinals; ``es`` keeps PROPORTIONAL CPM time (x = the
@@ -2041,14 +2523,17 @@ class TestActivityGraphEnriched:
 
     def test_hover_scheduled_node_labels_cpm_and_flags(self, baseline):
         """A scheduled node's tooltip carries the CPM timing (labeled '(CPM)' to separate it from
-        the wall-clock start/end), the float class + actual TF, and the CPM/Constrained flags."""
+        the scheduled start/end), the float class + actual TF, and the CPM/Constrained flags. With
+        no project-start anchor the start/end are bare hours — and never the old misleading literal
+        '(wall-clock)' tag (removed in the Increment-2a fix; a real anchor renders an actual date)."""
         raw = json.loads(baseline.raw_snapshot)["payload"]
         data = app_main._activity_graph_enriched(raw, self._schedule(), layer_by="topo")
         by_id = {n["id"]: n for n in data["nodes"]}
         hov = app_main._dag_hover(by_id["A"])
         assert "ES (CPM)" in hov and "LS (CPM)" in hov and "slack" in hov
-        assert "wall-clock" in hov                     # start/end line, distinct from CPM
-        assert "critical" in hov                       # float_class value
+        assert "start: 0h" in hov and "end: 4h" in hov  # scheduled instants, distinct from the CPM line
+        assert "wall-clock" not in hov                  # the misleading tag is gone (no anchor → bare h)
+        assert "critical" in hov                        # float_class value
         assert "CPM-critical" in hov and "Constrained" in hov   # A is both
         # B is off-chain and not CPM-critical → neither flag appears.
         assert "Constrained" not in app_main._dag_hover(by_id["B"])

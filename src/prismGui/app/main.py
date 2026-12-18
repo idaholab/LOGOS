@@ -125,7 +125,7 @@ from prismGui.app.scenario_model import (
     _scenario_dependency_suppression_rows, _add_dependency_suppression,
     _remove_dependency_suppression,
     _current_schedule_payload, _schedule_label,
-    _cleared_overlay, _scenario_change_lines, _scenario_diff,
+    _cleared_overlay, _scenario_change_lines, _scenario_diff, _window_text,
 )
 from prismGui.app.plan_of_record_model import (
     _por_is_empty, _por_next_asof_floor, _por_chain_run_ids, _run_is_adoptable, _adopt_step,
@@ -142,7 +142,8 @@ from prismGui.app.view_data import (
     _activity_graph_enriched, _graph_layout, _cpm_path_edges, _cpm_path_label,
     _evaluation_weights, _task_slip, _task_neighbors, _saturated_skills, _chain_sets,
     _WINDOW_TOL_HOURS, _window_preflight, _replan_diff, _default_original_run_id,
-    _buffer_burn
+    _buffer_burn, _resource_supply_series, _consumable_supply_series,
+    _fmt_clock, _date_ticks, _day_bands, _DAY_BAND_FILL, _NIGHT_BAND_FILL
 )
 
 # view-layer wiring used by main() / the page closures below
@@ -154,7 +155,7 @@ from prismGui.app.sidebar import (
 )
 from prismGui.app.pages.plan import _render_plan_page
 from prismGui.app.pages.results import _render_results_page
-from prismGui.app.pages.replan import _render_replan
+from prismGui.app.pages.replan import _render_replan, _window_label
 from prismGui.app.pages.scenarios import _render_scenarios
 
 
@@ -346,7 +347,7 @@ def main() -> None:
     # active page, so the just-stored, just-selected result resolves and renders in place. (The tabs
     # keep their build→run→what-if→library order; only the default landing changes.)
     pg = st.navigation([
-        st.Page(_page_plan,      title="Plan"),
+        st.Page(_page_plan,      title="Project"),
         st.Page(_page_results,   title="Results", default=True),
         st.Page(_page_replan,    title="Replan"),
         st.Page(_page_scenarios, title="Scenarios"),

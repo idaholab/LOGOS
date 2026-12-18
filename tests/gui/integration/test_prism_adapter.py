@@ -25,7 +25,7 @@ from pathlib import Path
 
 import pytest
 
-from prismGui.app.view_data import _buffer_burn, _replan_diff
+from prismGui.app.view_data import _activity_graph_enriched, _buffer_burn, _replan_diff
 from prismGui.domain import serialization as ser
 from prismGui.domain.hashing import hash_bytes, run_config_snapshot, scenario_snapshot
 from prismGui.domain.issues import IssueCategory, Severity
@@ -415,6 +415,42 @@ class TestPrismAdapterEndToEnd:
         assert r.disposition.overall is DispositionOverall.READY_WITH_WARNINGS
         assert r.disposition.indicators.audit_passed is Tri.TRUE
         assert r.disposition.indicators.schedule_complete is Tri.TRUE
+
+    def test_example_10_activity_dag_spine_straight_and_deoverlapped(self, example_10_path):
+        """The enriched Activity DAG (default ``schedule`` layout) on a REAL run, grounding the
+        de-overlap + closeness-to-chain rework: the gold CPM (logical) critical path is a STRAIGHT
+        y=0 spine (every ``cpm_critical`` node at y=0); the spine band sits STRICTLY below the
+        off-chain slack bands (so off-chain scheduled tasks fan clearly ABOVE it — request 4); and
+        NO two nodes share an (x, y) point (request 1/2). example_10's CPM path ≠ constrained chain,
+        so this also proves both critical structures coexist without the gold line weaving."""
+        store = InMemorySnapshotStore()
+        rc = RunConfig(run_config_id="rc", sgs=SGSVariant.MAX_USE_RES_RANKED,
+                       priority_rule="lf", seed=42)
+        request = _prepare(store, example_10_path, rc)
+        ex = InProcessPrismExecutor(store)
+        r = ex.get_result(ex.submit(request))
+        assert r.status is RunResultStatus.COMPLETED
+
+        # The DAG is fed the effective-plan payload (the tree the results page graphs), enriched
+        # with this run's schedule — exactly the results-page call, minus Streamlit.
+        raw = json.loads(store.get(request.effective_plan_hash))["payload"]
+        data = _activity_graph_enriched(raw, r.schedule, layer_by="schedule")
+        nodes = data["nodes"]
+        assert data["enriched"] is True and nodes
+
+        # Gold CPM path is a straight y=0 spine — every CPM-critical node lands exactly on it.
+        cpm = [n for n in nodes if n["cpm_critical"]]
+        assert cpm and all(n["y"] == 0.0 for n in cpm)
+
+        # Off-chain SCHEDULED tasks fan STRICTLY above the whole spine band (constrained ∪ CPM).
+        spine = [n for n in nodes if n["on_constrained_chain"] or n["cpm_critical"]]
+        off_up = [n for n in nodes if n["scheduled"]
+                  and not (n["on_constrained_chain"] or n["cpm_critical"]) and n["y"] > 0.0]
+        assert off_up and min(n["y"] for n in off_up) > max(n["y"] for n in spine)
+
+        # De-overlap guarantee: no two markers share a point.
+        points = {(round(n["x"], 6), round(n["y"], 6)) for n in nodes}
+        assert len(points) == len(nodes)
 
     def test_example_10_resource_utilization_timeline(self, example_10_path):
         """The demand-vs-capacity timeline rides ``diagnostics.resource_utilization``: one

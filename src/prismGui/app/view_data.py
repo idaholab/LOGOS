@@ -11,6 +11,7 @@ from prismGui.domain.results import TF_ZERO_TOL, FloatClass, Freshness, RunResul
 from prismGui.domain.run_config import EvaluationWeights, ModeSelection
 from prismGui.domain.scenario import Scenario
 from prismGui.domain.hashing import hash_scenario
+from prismGui.domain.serialization import hours_to_datetime, iso_to_hours, parse_project_start
 from prismGui.app.edit_model import _dependency_options, _task_options
 
 
@@ -48,12 +49,18 @@ def _issue_rows(issues) -> list[dict]:
     rows.sort(key=lambda r: _SEVERITY_ORDER.get(r["severity"], 9))
     return rows
 
-def _gantt_rows(schedule) -> list[dict]:
+def _gantt_rows(schedule, start=None) -> list[dict]:
     """One streamlit-free row per scheduled activity for the Gantt: numeric hour-offsets
     plus the float-class / chain metadata that drive bar color and the chain highlight.
-    Ordered as the schedule is (start-sorted), so the chart reads top-to-bottom by start."""
-    return [
-        {
+    Ordered as the schedule is (start-sorted), so the chart reads top-to-bottom by start.
+
+    With ``start`` (the project-start datetime) each row also carries ``start_clock`` /
+    ``end_clock`` wall-clock companions for the two instants (``start`` / ``end``); the
+    span fields (``duration`` / ``delay``) stay bare hours. ``start=None`` reproduces the
+    historical row shape byte-for-byte (the multi-run Gantt threads ``start`` through)."""
+    rows: list[dict] = []
+    for a in schedule.activities:
+        row = {
             "task": a.task_id,
             "start": a.start_hour,
             "end": a.end_hour,
@@ -63,8 +70,11 @@ def _gantt_rows(schedule) -> list[dict]:
             "on_chain": bool(a.on_constrained_chain),
             "description": a.description or "",
         }
-        for a in schedule.activities
-    ]
+        if start is not None:
+            row["start_clock"] = _fmt_clock(a.start_hour, start)
+            row["end_clock"] = _fmt_clock(a.end_hour, start)
+        rows.append(row)
+    return rows
 
 def _resource_util_rows(util) -> list[dict]:
     """Flatten a ResourceUtilizationDTO (series × intervals) into one streamlit-free row
@@ -109,22 +119,244 @@ def _step_series(rows: list[dict]) -> tuple[list, list, list]:
         avail.append(rows[-1]["available"])
     return xs, dem, avail
 
-def _schedule_csv(schedule) -> str:
+# -----------------------------------------------------------------------------
+# Wall-clock / calendar surfacing (shared, streamlit-free). The engine, hashing,
+# provenance and every analyst diagnostic speak "hours since project start"; these
+# builders ADD a human-facing calendar reading ALONGSIDE the hours (never replacing
+# them) for the outage manager, anchored at the project ``start`` (a tz-aware UTC
+# datetime; ``outage.start_date`` is date-only, so hour 0 is midnight). ``start`` may
+# be ``None`` (a payload we could not time-anchor) — every builder degrades to empty so
+# the caller keeps its numeric rendering. See ``hours_to_datetime`` in serialization.
+# -----------------------------------------------------------------------------
+
+# Day-stripe / night-shade fills for the time charts: subtle so the calendar rhythm
+# reads WITHOUT competing with the bars/step lines drawn on top (all bands sit below).
+# _DAY_BAND_FILL is (even-day, odd-day); even is fully transparent so only alternate
+# days carry a wash. Night is a muted slate matching the "#7f8c8d" reference-line grey.
+_DAY_BAND_FILL = ("rgba(0,0,0,0.00)", "rgba(0,0,0,0.035)")
+_NIGHT_BAND_FILL = "rgba(52,73,94,0.06)"
+
+# Ascending "nice" strides for date ticks: whole-day multiples for a multi-day horizon
+# (managers read day boundaries), sub-day hours for a short one. The first stride whose
+# tick count fits ``max_ticks`` wins, so a long horizon thins to a readable handful.
+_DATE_TICK_DAY_STEPS = (1, 2, 3, 5, 7, 10, 14, 21, 30, 60, 90)
+_DATE_TICK_SUBDAY_STEPS = (1, 2, 3, 6, 12)
+
+def _fmt_clock(hours, start) -> str:
+    """One hour-offset as a wall-clock ``"YYYY-MM-DD HH:MM"`` string (naive plant-local,
+    UTC-anchored — the schema carries no timezone). ``""`` when either input is ``None``
+    (an unscheduled value or a payload without an anchor), so a caller can drop it into a
+    caption/table cell unconditionally. Companion to the hours, never a replacement."""
+    if hours is None or start is None:
+        return ""
+    return hours_to_datetime(hours, start).strftime("%Y-%m-%d %H:%M")
+
+def _date_ticks(start, min_h, max_h, max_ticks: int = 12) -> dict:
+    """Wall-clock tick labels for a numeric "hours since project start" axis — the house
+    convention (``_graph_layout``) keeps x in real hours and labels it via
+    ``tickmode="array"``, so this returns ``{"vals": [hours], "text": [str]}`` for exactly
+    that, never a Plotly date axis. A span of two days or more gets day-aligned ticks at
+    calendar midnights labelled ``MM-DD``; a shorter span gets sub-day ticks labelled
+    ``MM-DD HH:MM``. Ticks thin to ``<= max_ticks``. Degenerate/empty span or no anchor ->
+    empty, and the caller keeps its bare-hours axis."""
+    if start is None or min_h is None or max_h is None or max_h <= min_h:
+        return {"vals": [], "text": []}
+    span = max_h - min_h
+    # Hours from hour 0 to the first wall-clock midnight (0 when start is midnight, the
+    # date-only norm; the offset handles a datetime start defensively).
+    hod = start.hour + start.minute / 60.0 + start.second / 3600.0 + start.microsecond / 3.6e9
+    first_midnight = (-hod) % 24.0
+    if span >= 48.0:
+        k0 = math.ceil((min_h - first_midnight) / 24.0)
+        mids, h = [], first_midnight + k0 * 24.0
+        while h <= max_h + 1e-9:
+            if h >= min_h - 1e-9:
+                mids.append(h)
+            h += 24.0
+        step = next((s for s in _DATE_TICK_DAY_STEPS if len(mids[::s]) <= max_ticks),
+                    _DATE_TICK_DAY_STEPS[-1])
+        vals, fmt = mids[::step], "%m-%d"
+    else:
+        step = next((s for s in _DATE_TICK_SUBDAY_STEPS if int(span // s) + 1 <= max_ticks),
+                    _DATE_TICK_SUBDAY_STEPS[-1])
+        first = math.ceil(min_h / step) * step
+        vals, h = [], float(first)
+        while h <= max_h + 1e-9:
+            vals.append(h)
+            h += step
+        fmt = "%m-%d %H:%M"
+    return {"vals": vals, "text": [hours_to_datetime(v, start).strftime(fmt) for v in vals]}
+
+def _day_bands(start, min_h, max_h, working_hours_per_day, shift_start_hour=None) -> list[dict]:
+    """Calendar-day (and, when the plant is not 24 h, day/night shift) bands for a time
+    chart, as ``[{"x0","x1","kind"}]`` in HOURS. ``kind`` is ``"day_even"``/``"day_odd"``
+    for the alternating calendar-day stripes (parity keyed off the date, so it stays stable
+    as the window pans) plus ``"night"`` for the off-shift complement when
+    ``working_hours_per_day < 24`` (the shift is ``[shift_start_hour, +working_hours_per_day)``
+    each day; ``shift_start_hour`` defaults to 0). ``working_hours_per_day >= 24`` (the
+    continuous-ops default) yields day stripes only. No anchor / degenerate span -> ``[]``."""
+    if start is None or min_h is None or max_h is None or max_h <= min_h:
+        return []
+    hod = start.hour + start.minute / 60.0 + start.second / 3600.0 + start.microsecond / 3.6e9
+    first_midnight = (-hod) % 24.0
+    bands: list[dict] = []
+    # Alternating calendar-day stripes, clipped to [min_h, max_h].
+    k = math.floor((min_h - first_midnight) / 24.0)
+    while first_midnight + k * 24.0 < max_h:
+        day_start = first_midnight + k * 24.0
+        x0, x1 = max(day_start, min_h), min(day_start + 24.0, max_h)
+        if x1 > x0:
+            parity = hours_to_datetime(day_start, start).date().toordinal() % 2
+            bands.append({"x0": x0, "x1": x1,
+                          "kind": "day_even" if parity == 0 else "day_odd"})
+        k += 1
+    # Night = the off-shift complement of the working intervals, as CONTINUOUS blocks that
+    # cross midnight (e.g. a 06:00 12 h shift leaves one night 18:00->06:00 next day).
+    if working_hours_per_day < 24.0:
+        shift0 = shift_start_hour or 0.0
+        works, kk = [], math.floor((min_h - first_midnight) / 24.0) - 1
+        while first_midnight + kk * 24.0 < max_h + 24.0:
+            ws = first_midnight + kk * 24.0 + shift0
+            works.append((ws, ws + working_hours_per_day))
+            kk += 1
+        cursor = min_h
+        for ws, we in works:
+            if ws > cursor:
+                nx1 = min(ws, max_h)
+                if nx1 > cursor:
+                    bands.append({"x0": cursor, "x1": nx1, "kind": "night"})
+            cursor = max(cursor, min(we, max_h))
+            if cursor >= max_h:
+                break
+        if cursor < max_h:
+            bands.append({"x0": cursor, "x1": max_h, "kind": "night"})
+    return bands
+
+# -----------------------------------------------------------------------------
+# Project-page SUPPLY series (input side): renewable-pool availability and
+# consumable cumulative supply over time. These read the raw INPUT payload
+# (baseline + any materialized overlay) — never a RunResult — so they carry NO
+# usage/demand. Demand-vs-capacity and inventory drawdown are OUTPUT and live in
+# the Results resource-utilization chart (``_resource_util_rows``). Pure: no st.
+# -----------------------------------------------------------------------------
+
+def _supply_horizon(payload: dict, start) -> float:
+    """Right edge (hours from project start) for the supply plots: the latest availability-window
+    end and the latest consumable restock delivery, or 0.0 when the plan carries neither. Lets a
+    restock-free consumable (a flat supply line) and every series share one x-axis extent."""
+    hours = [0.0]
+    for pool in payload.get("resources") or []:
+        for p in pool.get("availability_periods") or []:
+            if p.get("end_date") is not None:
+                hours.append(iso_to_hours(p["end_date"], start))
+    for c in payload.get("consumables") or []:
+        for r in c.get("restocks") or []:
+            if r.get("delivery_hour") is not None:
+                hours.append(float(r["delivery_hour"]))
+    return max(hours)
+
+def _resource_supply_series(payload: dict) -> list[dict]:
+    """Renewable-pool AVAILABILITY over time — the plan INPUT, before any run. One series per
+    ``resources[]`` pool, each ``{skill_type, hours, counts}`` shaped for a step (``line_shape='hv'``)
+    plot in "hours since project start". The level over any interval is the SUM of the
+    ``available_count`` of the availability periods covering it, so disjoint windows read as their
+    own count, a gap between windows sits at 0, and a rare overlap reads as the combined crew. This
+    is SUPPLY only — demand/consumption is output and lives on the Results page.
+
+    Returns ``[]`` when the plan defines no pools (or cannot be time-anchored); the render helper
+    then shows a caption rather than an empty chart. Pure — no ``st``."""
+    resources = payload.get("resources") or []
+    if not resources:
+        return []
+    raw_start = (payload.get("outage") or {}).get("start_date")
+    if raw_start is None:
+        return []
+    start = parse_project_start(raw_start)
+    series: list[dict] = []
+    for pool in resources:
+        ivs = []
+        for p in pool.get("availability_periods") or []:
+            if p.get("start_date") is None or p.get("end_date") is None:
+                continue
+            if p.get("available_count") is None:
+                continue
+            s = iso_to_hours(p["start_date"], start)
+            e = iso_to_hours(p["end_date"], start)
+            if e > s:
+                ivs.append((s, e, float(p["available_count"])))
+        if not ivs:
+            continue
+        bounds = sorted({b for s, e, _ in ivs for b in (s, e)})
+        hours, counts = [], []
+        for i in range(len(bounds) - 1):
+            b0, b1 = bounds[i], bounds[i + 1]
+            counts.append(sum(c for s, e, c in ivs if s <= b0 and e >= b1))
+            hours.append(b0)
+        hours.append(bounds[-1])              # close the final step flat at its window end
+        counts.append(counts[-1])
+        series.append({"skill_type": pool.get("skill_type", ""), "hours": hours, "counts": counts})
+    return series
+
+def _consumable_supply_series(payload: dict) -> list[dict]:
+    """Non-renewable (consumable) CUMULATIVE SUPPLY over time — the plan INPUT. One series per
+    ``consumables[]`` item, each ``{item_id, hours, quantities}`` shaped for a step
+    (``line_shape='hv'``) curve that starts at ``total_quantity`` on hour 0 and steps UP by each
+    restock's ``quantity`` at its ``delivery_hour`` (hours from start, not a date). Every series is
+    extended flat to the shared ``_supply_horizon`` so a restock-free item still draws a line.
+    SUPPLY only — drawdown from task demand is output (Results). Pure — no ``st``.
+
+    Returns ``[]`` when the plan defines no consumables (or cannot be time-anchored)."""
+    consumables = payload.get("consumables") or []
+    if not consumables:
+        return []
+    raw_start = (payload.get("outage") or {}).get("start_date")
+    if raw_start is None:
+        return []
+    start = parse_project_start(raw_start)
+    horizon = _supply_horizon(payload, start)
+    series: list[dict] = []
+    for c in consumables:
+        total = c.get("total_quantity")
+        if total is None:
+            continue
+        restocks = sorted(
+            (r for r in (c.get("restocks") or [])
+             if r.get("delivery_hour") is not None and r.get("quantity") is not None),
+            key=lambda r: float(r["delivery_hour"]))
+        hours, quantities = [0.0], [float(total)]
+        running = float(total)
+        for r in restocks:
+            running += float(r["quantity"])
+            hours.append(float(r["delivery_hour"]))
+            quantities.append(running)
+        if horizon > hours[-1]:               # extend the final level flat to the shared right edge
+            hours.append(horizon)
+            quantities.append(running)
+        series.append({"item_id": c.get("item_id", ""), "hours": hours, "quantities": quantities})
+    return series
+
+def _schedule_csv(schedule, start=None) -> str:
     """The full schedule as CSV text (stdlib ``csv``), including the columns the on-screen
     table omits: ``tf_actual_hours``, ``wbs_group``, and the resolved ``actual_resources``
     serialized as ``MECHANIC:2;HP_TECH:1``. Streamlit-free — returns a string; the download
-    button is the render helper."""
+    button is the render helper.
+
+    When ``start`` (the project-start datetime) is given, ``start`` / ``end`` wall-clock
+    columns are inserted beside the hour offsets — additive only, so the default
+    ``start=None`` call is byte-for-byte the historical CSV."""
     header = [
         "task_id", "start_hour", "end_hour", "duration", "delay_hours",
         "float_class", "on_constrained_chain", "tf_actual_hours", "wbs_group",
         "actual_resources", "description",
     ]
+    if start is not None:
+        header = header[:2] + ["start"] + header[2:3] + ["end"] + header[3:]
     buf = io.StringIO()
     writer = csv.writer(buf)
     writer.writerow(header)
     for a in schedule.activities:
         resources = ";".join(f"{r.skill_type}:{r.crew_count}" for r in a.actual_resources)
-        writer.writerow([
+        row = [
             a.task_id, a.start_hour, a.end_hour, a.duration, a.delay_hours,
             a.float_class.value if a.float_class is not None else "",
             a.on_constrained_chain,
@@ -132,7 +364,11 @@ def _schedule_csv(schedule) -> str:
             a.wbs_group or "",
             resources,
             a.description or "",
-        ])
+        ]
+        if start is not None:
+            row = row[:2] + [_fmt_clock(a.start_hour, start)] + row[2:3] \
+                + [_fmt_clock(a.end_hour, start)] + row[3:]
+        writer.writerow(row)
     return buf.getvalue()
 
 _DISPOSITION_INDICATOR_LABELS = (
@@ -205,7 +441,7 @@ def _scenario_hash_labels(scenarios) -> dict[str, str]:
     id/name, so we re-hash the live scenarios and match. Pure — hashing is stdlib SHA-256, no ``st``."""
     return {hash_scenario(s): (s.name or s.scenario_id) for s in scenarios}
 
-def _comparison_rows(results, scenario_labels, freshness_by_run) -> list[dict]:
+def _comparison_rows(results, scenario_labels, freshness_by_run, start=None) -> list[dict]:
     """One streamlit-free row per run for the side-by-side comparison table, in the given order —
     ``{run_id, scenario, status, makespan_hours, cpm_lower_bound_hours, optimism_gap_hours, fitness,
     disposition, freshness}``. The ``scenario`` label resolves ``provenance.scenario_delta_hash``
@@ -215,7 +451,13 @@ def _comparison_rows(results, scenario_labels, freshness_by_run) -> list[dict]:
     cell" convention); ``fitness`` is ``None`` unless a ``FitnessDTO`` rides ``diagnostics``. The
     ``freshness`` cell maps ``freshness_by_run[run_id]`` (a ``{run_id: Freshness}`` map the caller
     computes via ``services`` — kept out of this module so it stays ``st``/``services``-free) through
-    ``_FRESHNESS_LABEL``, empty string when a run is absent from the map. Pure — no ``st``."""
+    ``_FRESHNESS_LABEL``, empty string when a run is absent from the map.
+
+    ``start`` (the project-start datetime) adds a ``makespan_finish`` companion column next to
+    ``makespan_hours`` and a ``cpm_floor_finish`` next to ``cpm_lower_bound_hours`` — both are finish
+    INSTANTS (finish measured from hour 0 → a projected-finish date), ``""`` for a run with no
+    schedule; the optimism-gap SPAN stays bare hours. ``start=None`` reproduces the historical
+    columns byte-for-byte. Pure — no ``st``."""
     rows: list[dict] = []
     for r in results:
         h = r.provenance.scenario_delta_hash
@@ -224,17 +466,22 @@ def _comparison_rows(results, scenario_labels, freshness_by_run) -> list[dict]:
         fitness = None
         if r.diagnostics is not None and r.diagnostics.fitness is not None:
             fitness = r.diagnostics.fitness.composite
-        rows.append({
+        row = {
             "run_id": r.run_id,
             "scenario": scenario,
             "status": r.status.value,
             "makespan_hours": None if sched is None else sched.makespan_hours,
-            "cpm_lower_bound_hours": None if sched is None else sched.cpm_lower_bound_hours,
-            "optimism_gap_hours": None if sched is None else sched.optimism_gap_hours,
-            "fitness": fitness,
-            "disposition": r.disposition.overall.value if r.disposition is not None else None,
-            "freshness": _FRESHNESS_LABEL.get(freshness_by_run.get(r.run_id), ""),
-        })
+        }
+        if start is not None:
+            row["makespan_finish"] = "" if sched is None else _fmt_clock(sched.makespan_hours, start)
+        row["cpm_lower_bound_hours"] = None if sched is None else sched.cpm_lower_bound_hours
+        if start is not None:
+            row["cpm_floor_finish"] = "" if sched is None else _fmt_clock(sched.cpm_lower_bound_hours, start)
+        row["optimism_gap_hours"] = None if sched is None else sched.optimism_gap_hours
+        row["fitness"] = fitness
+        row["disposition"] = r.disposition.overall.value if r.disposition is not None else None
+        row["freshness"] = _FRESHNESS_LABEL.get(freshness_by_run.get(r.run_id), "")
+        rows.append(row)
     return rows
 
 def _augmentation_candidates(util) -> list[dict]:
@@ -272,14 +519,22 @@ def _augmentation_candidates(util) -> list[dict]:
     rows.sort(key=lambda r: (-r["saturated_hours"], -r["peak_shortfall"], r["skill_type"]))
     return rows
 
-def _augmentation_delta(before, after) -> list[dict]:
+_CLOCK_METRICS = {"makespan_hours"}  # augmentation-delta rows whose before/after are datable finish instants
+
+def _augmentation_delta(before, after, start=None) -> list[dict]:
     """Before/after rows for a resource-augmentation what-if — one dict per headline metric
     ``{metric, before, after, delta, pct}`` with ``delta = after - before`` and ``pct = delta /
     before`` (``None`` when ``before`` is missing or zero). Reads ``makespan_hours`` and
     ``optimism_gap_hours`` off each run's ``schedule`` and the composite off ``diagnostics.fitness``;
     a missing schedule/fitness (a FAILED side, a bare ``DiagnosticsDTO``) yields ``None`` cells rather
     than raising (the "no data → None cell" convention). ``cpm_lower_bound_hours`` is omitted — it is
-    logical and unchanged by resources. Pure — takes two ``RunResult`` DTOs, no ``st``/``services``."""
+    logical and unchanged by resources.
+
+    ``start`` (the project-start datetime) adds ``before_finish`` / ``after_finish`` companion cells
+    to the ``makespan_hours`` row ONLY — that metric's before/after are finish INSTANTS (→ a
+    projected-finish date); the optimism-gap SPAN and the unitless fitness composite get ``""`` there.
+    ``start=None`` reproduces the historical rows byte-for-byte. Pure — takes two ``RunResult`` DTOs,
+    no ``st``/``services``."""
     def _sched(run, attr):
         s = run.schedule
         return None if s is None else getattr(s, attr)
@@ -298,10 +553,15 @@ def _augmentation_delta(before, after) -> list[dict]:
         numeric = isinstance(b, (int, float)) and isinstance(a, (int, float))
         delta = (a - b) if numeric else None
         pct = (delta / b) if (numeric and b) else None
-        rows.append({"metric": metric, "before": b, "after": a, "delta": delta, "pct": pct})
+        row = {"metric": metric, "before": b, "after": a, "delta": delta, "pct": pct}
+        if start is not None:
+            datable = metric in _CLOCK_METRICS
+            row["before_finish"] = _fmt_clock(b, start) if datable else ""
+            row["after_finish"] = _fmt_clock(a, start) if datable else ""
+        rows.append(row)
     return rows
 
-def _sweep_rows(results, label_by_run, freshness_by_run, label_key="priority_rule") -> list[dict]:
+def _sweep_rows(results, label_by_run, freshness_by_run, label_key="priority_rule", start=None) -> list[dict]:
     """Leaderboard rows for a config sweep (Phase-4.3) — one dict per swept run, ranked
     shortest-makespan-first, ``{<label_key>, status, makespan_hours, optimism_gap_hours, fitness,
     delta_vs_best, freshness}``. The sweep varies ONE ``RunConfig`` axis (priority rule / SGS variant /
@@ -315,8 +575,13 @@ def _sweep_rows(results, label_by_run, freshness_by_run, label_key="priority_rul
     run — has no makespan). ``fitness`` is the composite when a ``FitnessDTO`` is present else ``None``;
     ``freshness`` maps the supplied ``{run_id: Freshness}`` through ``_FRESHNESS_LABEL`` (the SAME dict 4.1
     uses; missing → ``""``). Sorted so completed/with-a-makespan runs lead in ascending makespan and any
-    FAILED runs sink to the bottom (label tiebreak). ``results == []`` → ``[]``. Pure — takes DTOs + the
-    two maps, no ``st``/``services``."""
+    FAILED runs sink to the bottom (label tiebreak). ``results == []`` → ``[]``.
+
+    ``start`` (the project-start datetime) adds a ``makespan_finish`` companion column next to
+    ``makespan_hours`` — a finish INSTANT (→ a projected-finish date), ``""`` for a run with no
+    makespan; the optimism-gap and delta-vs-best SPANS stay bare hours and the sort keys are
+    unaffected. ``start=None`` reproduces the historical columns byte-for-byte. Pure — takes DTOs +
+    the two maps, no ``st``/``services``."""
     makespans = [r.schedule.makespan_hours for r in results
                  if r.schedule is not None and r.schedule.makespan_hours is not None]
     best = min(makespans) if makespans else None
@@ -327,21 +592,24 @@ def _sweep_rows(results, label_by_run, freshness_by_run, label_key="priority_rul
         fitness = (r.diagnostics.fitness.composite
                    if (r.diagnostics is not None and r.diagnostics.fitness is not None) else None)
         delta_vs_best = (makespan - best) if (makespan is not None and best is not None) else None
-        rows.append({
+        row = {
             label_key: label_by_run.get(r.run_id, ""),
             "status": r.status.value,
             "makespan_hours": makespan,
-            "optimism_gap_hours": None if sched is None else sched.optimism_gap_hours,
-            "fitness": fitness,
-            "delta_vs_best": delta_vs_best,
-            "freshness": _FRESHNESS_LABEL.get(freshness_by_run.get(r.run_id), ""),
-        })
+        }
+        if start is not None:
+            row["makespan_finish"] = "" if makespan is None else _fmt_clock(makespan, start)
+        row["optimism_gap_hours"] = None if sched is None else sched.optimism_gap_hours
+        row["fitness"] = fitness
+        row["delta_vs_best"] = delta_vs_best
+        row["freshness"] = _FRESHNESS_LABEL.get(freshness_by_run.get(r.run_id), "")
+        rows.append(row)
     rows.sort(key=lambda row: (row["makespan_hours"] is None,
                                row["makespan_hours"] if row["makespan_hours"] is not None else 0.0,
                                row[label_key]))
     return rows
 
-def _makespan_bar_rows(labeled_results) -> list[dict]:
+def _makespan_bar_rows(labeled_results, start=None) -> list[dict]:
     """Streamlit-free rows for the overlaid makespan bar chart shared by the three Phase-4
     orchestration views (Compare runs / Augment resources / Sweep) — one dict per labeled run, in the
     given order, ``{label, status, cpm_lower_bound_hours, optimism_gap_hours, makespan_hours,
@@ -352,7 +620,12 @@ def _makespan_bar_rows(labeled_results) -> list[dict]:
     makespan_hours``); a run with no schedule (FAILED/CANCELLED) yields ``None`` for all three (the
     render helper drops it from the bars). ``is_best`` is ``True`` for every run whose makespan equals
     the smallest makespan among runs that have one (ties → multiple ``True``; all ``False`` when no run
-    completed). Pure — takes DTOs, no ``st``/Plotly."""
+    completed).
+
+    ``start`` (the project-start datetime) adds ``makespan_clock`` and ``cpm_lower_bound_clock``
+    companion fields (finish INSTANTS → projected-finish dates), ``""`` for a run with no schedule; the
+    optimism-gap SPAN stays bare hours. ``start=None`` reproduces the historical rows byte-for-byte.
+    Pure — takes DTOs, no ``st``/Plotly."""
     makespans = [r.schedule.makespan_hours for _label, r in labeled_results
                  if r.schedule is not None and r.schedule.makespan_hours is not None]
     best = min(makespans) if makespans else None
@@ -360,17 +633,21 @@ def _makespan_bar_rows(labeled_results) -> list[dict]:
     for label, r in labeled_results:
         sched = r.schedule
         makespan = None if sched is None else sched.makespan_hours
-        rows.append({
+        row = {
             "label": label,
             "status": r.status.value,
             "cpm_lower_bound_hours": None if sched is None else sched.cpm_lower_bound_hours,
             "optimism_gap_hours": None if sched is None else sched.optimism_gap_hours,
             "makespan_hours": makespan,
             "is_best": makespan is not None and best is not None and makespan == best,
-        })
+        }
+        if start is not None:
+            row["makespan_clock"] = "" if sched is None else _fmt_clock(makespan, start)
+            row["cpm_lower_bound_clock"] = "" if sched is None else _fmt_clock(sched.cpm_lower_bound_hours, start)
+        rows.append(row)
     return rows
 
-def _multi_gantt_rows(labeled_results) -> list[dict]:
+def _multi_gantt_rows(labeled_results, start=None) -> list[dict]:
     """Streamlit-free rows for the aligned multi-run Gantt (Compare runs / Augment resources) — the
     per-activity ``_gantt_rows`` of each run's schedule, each tagged with the caller-supplied
     ``run_label`` and concatenated in the given run order: ``{run_label, task, start, end, duration,
@@ -379,12 +656,16 @@ def _multi_gantt_rows(labeled_results) -> list[dict]:
     rows share one numeric x-axis with no alignment transform — the render helper facets one subplot
     per run over that shared axis. A run with no schedule (FAILED/CANCELLED) contributes zero rows (the
     render helper names it instead); within a run the rows stay start-sorted (inherited from
-    ``_gantt_rows``). Pure — delegates to ``_gantt_rows``, no ``st``/Plotly."""
+    ``_gantt_rows``).
+
+    ``start`` (the project-start datetime) is threaded straight into ``_gantt_rows`` so each row
+    carries ``start_clock`` / ``end_clock`` companions for the wall-clock hover; ``start=None`` keeps
+    the historical hours-only rows. Pure — delegates to ``_gantt_rows``, no ``st``/Plotly."""
     rows: list[dict] = []
     for label, r in labeled_results:
         if r.schedule is None:
             continue
-        for g in _gantt_rows(r.schedule):
+        for g in _gantt_rows(r.schedule, start):
             rows.append({"run_label": label, **g})
     return rows
 
@@ -569,10 +850,16 @@ def _dag_node_color(float_class) -> str:
 
 def _dag_hover(n: dict) -> str:
     """Hover tooltip for one activity-DAG node. A scheduled (enriched) node gets the run overlay:
-    CPM ES/LS/slack — labeled "(CPM)" so they read as project-start-axis values, never confused
-    with the wall-clock start/end also shown — plus the float class + actual total float, and the
-    CPM-critical / constrained flags. A structural node (pre-run, or an un-timed/unscheduled task
-    with no DTO) falls back to the duration/depth line. Pure — string formatting only."""
+    CPM ES/LS/slack — labeled "(CPM)" so they read as project-start-axis values — the scheduled
+    start/end, plus the float class + actual total float, and the CPM-critical / constrained flags.
+    A structural node (pre-run, or an un-timed/unscheduled task with no DTO) falls back to the
+    duration/depth line.
+
+    When ``_activity_graph_enriched`` was given a project start, each DATABLE instant on the node
+    (ES/LS/start/end) also carries a wall-clock companion (``es_clock`` / ``ls_clock`` /
+    ``start_clock`` / ``end_clock``), rendered here as ``42h (2025-04-09 06:00)`` beside the hours;
+    the ``slack`` and ``TF actual`` SPANS stay bare hours. Without those companions every instant
+    renders as bare hours exactly as before. Pure — string formatting only."""
     label = n.get("label", n["id"])
     if not n.get("scheduled"):
         return f"{label}<br>duration: {n.get('duration')}h<br>depth: {n.get('depth')}"
@@ -580,12 +867,18 @@ def _dag_hover(n: dict) -> str:
     def _h(v) -> str:
         return "—" if v is None else f"{v:g}h"
 
+    def _c(hkey: str, ckey: str) -> str:
+        """Hours plus a parenthetical wall-clock date when the enriched builder supplied one."""
+        h = _h(n.get(hkey))
+        clock = n.get(ckey)
+        return f"{h} ({clock})" if clock else h
+
     lines = [f"<b>{label}</b>"]
     if n.get("description"):
         lines.append(str(n["description"]))
-    lines.append(f"ES (CPM): {_h(n.get('es_hours'))} · LS (CPM): {_h(n.get('ls_hours'))} · "
+    lines.append(f"ES (CPM): {_c('es_hours', 'es_clock')} · LS (CPM): {_c('ls_hours', 'ls_clock')} · "
                  f"slack: {_h(n.get('cpm_slack_hours'))}")
-    lines.append(f"start: {_h(n.get('start_hour'))} · end: {_h(n.get('end_hour'))} (wall-clock)")
+    lines.append(f"start: {_c('start_hour', 'start_clock')} · end: {_c('end_hour', 'end_clock')}")
     lines.append(f"float: {n.get('float_class') or '—'} · "
                  f"TF actual: {_h(n.get('tf_actual_hours'))}")
     flags = [f for f, on in (("CPM-critical", n.get("cpm_critical")),
@@ -607,14 +900,18 @@ def _cpm_path_label(cpm_critical_path) -> str:
     header; an empty path yields ``""`` (the caller then shows nothing). Pure — string join only."""
     return " → ".join(cpm_critical_path)
 
-def _activity_graph_enriched(raw_tree, schedule, layer_by: str = "topo") -> dict:
+def _activity_graph_enriched(raw_tree, schedule, layer_by: str = "topo", start=None) -> dict:
     """The activity DAG ENRICHED with a selected run's analytics: the same structural nodes/edges
     as ``_activity_graph_data`` (built from the current INPUT schedule), overlaid — keyed by
     task_id — with the run's chain-coloring, CPM ES/LS/slack, CPM-critical / constrained flags,
     and the resource-contention arcs. ``layer_by`` chooses the x axis: ``schedule`` (the default —
-    actual start hour, y = float-class bands), ``topo`` (longest-path depth, the base layout), or
-    ``es`` / ``ls`` (CPM time, project start = 0), each falling back to depth for a node with no
-    value. ``schedule`` additionally remaps its distinct start hours to EVENLY-SPACED ORDINAL
+    actual start hour), ``topo`` (longest-path depth, the base layout), or ``es`` / ``ls`` (CPM
+    time, project start = 0), each falling back to depth for a node with no value. Regardless of x,
+    **y encodes distance from the constrained spine**: the constrained-chain ∪ CPM-critical nodes
+    lie on a straight horizontal spine (y=0), off-chain scheduled tasks fan ABOVE it in bounded
+    slack tiers (nearer-critical lower), and unscheduled/grey tasks sit one band BELOW — so both the
+    gold CPM path and the resource-constrained chain read as one straight line and no two nodes share
+    a point. ``schedule`` additionally remaps its distinct start hours to EVENLY-SPACED ORDINAL
     columns (so proportional-time clustering can't overlap nodes); each node then carries
     ``x_value`` (its true start hour) and the result carries ``x_ticks`` (``{vals, text}`` mapping
     ordinal columns back to hours, thinned for a wide axis). Every mode returns ``x_columns`` (the
@@ -622,7 +919,14 @@ def _activity_graph_enriched(raw_tree, schedule, layer_by: str = "topo") -> dict
     Two asymmetries are tolerated without raising: the DTO carries synthetic START/END the input
     topology omits (ignored — no node), and an un-timed task has no DTO (stays structural/grey,
     ``scheduled=False``). Contention arcs are filtered to pairs whose endpoints are both nodes (same
-    guard as ``_activity_graph_data``). Pure — stdlib only."""
+    guard as ``_activity_graph_data``).
+
+    ``start`` (the project-start datetime) adds wall-clock companions to each SCHEDULED node's
+    datable instants — ``start_clock`` / ``end_clock`` / ``es_clock`` / ``ls_clock`` (``_dag_hover``
+    renders them beside the hours) — and swaps the schedule-mode ``x_ticks`` text to compact
+    ``MM-DD HH:MM`` dates (the ordinal ``vals`` are unchanged; the axis stays ordinal-remapped, so
+    the tick TEXT is dated in place rather than routed through ``_date_ticks``). ``start=None`` adds
+    NO keys and keeps the historical bare-hour ticks — byte-identical to today. Pure — stdlib only."""
     base = _activity_graph_data(raw_tree)
     by_task = {a.task_id: a for a in schedule.activities}
     cpm = set(schedule.cpm_critical_path)
@@ -644,6 +948,13 @@ def _activity_graph_enriched(raw_tree, schedule, layer_by: str = "topo") -> dict
                 start_hour=a.start_hour, end_hour=a.end_hour,
                 description=a.description,
             )
+            if start is not None:
+                node.update(
+                    start_clock=_fmt_clock(a.start_hour, start),
+                    end_clock=_fmt_clock(a.end_hour, start),
+                    es_clock=_fmt_clock(a.es_hours, start),
+                    ls_clock=_fmt_clock(a.ls_hours, start),
+                )
             if layer_by == "schedule" and a.start_hour is not None:
                 node["x"] = float(a.start_hour)          # actual scheduled start (wall-clock hours)
             elif layer_by == "es" and a.es_hours is not None:
@@ -662,29 +973,26 @@ def _activity_graph_enriched(raw_tree, schedule, layer_by: str = "topo") -> dict
             )
         nodes.append(node)
 
-    # Re-lane the y-axis. The base ``_activity_graph_data`` places y by document order within a
-    # depth layer — arbitrary relative to the run — so nodes pile up and the gold CPM line jumps
-    # lane-to-lane. Two enriched layouts fix that, chosen by ``layer_by``:
+    # Re-lane the y-axis so it encodes DISTANCE FROM THE CONSTRAINED SPINE (the base
+    # ``_activity_graph_data`` places y by document order within a depth layer — arbitrary relative to
+    # the run — so nodes pile up and the gold line jumps lane-to-lane). The rule is the same for every
+    # ``layer_by`` (only x differs):
     #
-    # *schedule* (the default) reads x as the ACTUAL START HOUR, which frees y to encode the run's
-    # FLOAT CLASS — the node's colour — as horizontal BANDS: critical on the centre spine (y=0),
-    # zero-float and positive-float stacked above it, grey (unscheduled / unclassified) below.
-    # Within one (band, start-hour) group the highest-priority node anchors the band centre and any
-    # co-starting peers fan outward (+1, -1, +2 …); band spacing is sized from the busiest group so
-    # a fan never reaches into a neighbouring band. Net effect: real time on x, criticality on y —
-    # the left-hand pile of equal-depth / equal-ES nodes the other layouts show spreads along the
-    # true start times, and same-class tasks read as a row. The CPM path still lands on the y=0
-    # spine because its activities start at strictly-increasing hours (zero-float, back-to-back),
-    # so each holds its own start-hour column in the critical band and wins the centre.
+    #   • band 0 — the SPINE (y=0): every node on the constrained chain OR CPM-critical. Pinning the
+    #     spine to CHAIN MEMBERSHIP (not float class) keeps BOTH the gold CPM (logical) path and the
+    #     resource-constrained chain reading as one straight horizontal line — a CPM-critical task that
+    #     carries resource slack still sits on the spine, so the gold line never weaves.
+    #   • bands 1..N ABOVE the spine — off-chain SCHEDULED tasks, bucketed by ACTUAL total float into a
+    #     few slack TIERS (least slack just above the spine, most slack highest): "how close is this
+    #     task to being on the constrained path?". Terciles of the distinct off-spine floats bound the
+    #     height regardless of the float spread (never one band per distinct float).
+    #   • band -1 BELOW the spine — unscheduled / grey (no run classification).
     #
-    # every OTHER mode (topo / es / ls) keeps the pure SPINE layout: within each x-COLUMN (a depth,
-    # or an ES/LS value) the highest-priority node (CPM-critical, then constrained-chain, then the
-    # rest) is pinned to the centre and the others fan outward. The CPM path advances through
-    # strictly-increasing x there too, so it reads as a straight horizontal spine at y=0 and
-    # constrained-chain nodes sit nearest it.
-    #
-    # Only y changes; x still encodes the chosen axis. Both layouts need the run's CPM/chain flags,
-    # which exist only in this enriched path — the structural pre-run graph keeps its doc-order lanes.
+    # Within a (band, x-column) group the highest-priority node (CPM-critical, then constrained, then
+    # the rest) holds the band centre and peers fan outward (+1, -1, +2 …); band spacing is sized from
+    # the busiest group so a fan never reaches a neighbour. Distinct x-columns never collide and a fan
+    # gives distinct y within a column, so no two nodes ever share a point. The run's CPM/chain flags
+    # exist only in this enriched path — the structural pre-run graph keeps its doc-order lanes.
     def _lane_priority(n: dict) -> int:
         if n.get("cpm_critical"):
             return 0
@@ -714,35 +1022,56 @@ def _activity_graph_enriched(raw_tree, schedule, layer_by: str = "topo") -> dict
         # Tick labels: map ordinal columns back to their true hour, thinned to ≤ ~18 labels so a
         # wide axis stays readable (Plotly rotates what remains). Caller applies these in schedule.
         stride = max(1, (len(distinct) + 17) // 18)
-        x_ticks = {"vals": [float(i) for i in range(0, len(distinct), stride)],
-                   "text": [f"{distinct[i]:g}" for i in range(0, len(distinct), stride)]}
+        if start is not None:
+            # Axis is ordinal-remapped (not continuous hours), so we can't route through
+            # ``_date_ticks``; date the tick TEXT in place — compact ``MM-DD HH:MM`` for the true
+            # start hour each retained column maps back to. The ordinal ``vals`` are untouched.
+            text = [hours_to_datetime(distinct[i], start).strftime("%m-%d %H:%M")
+                    for i in range(0, len(distinct), stride)]
+        else:
+            text = [f"{distinct[i]:g}" for i in range(0, len(distinct), stride)]
+        x_ticks = {"vals": [float(i) for i in range(0, len(distinct), stride)], "text": text}
 
-        # Float class → band index (a multiple of ``spacing``). critical anchors the centre spine
-        # (0); the scheduled-but-slack classes stack above; grey / unscheduled sits below.
-        _BAND_INDEX = {"critical": 0, "zero_float": 1, "positive_float": 2}
+    # --- y = distance from the constrained spine (every enriched layout) ----------------------
+    def _is_spine(n: dict) -> bool:
+        return bool(n.get("cpm_critical") or n.get("on_constrained_chain"))
 
-        def _band(n: dict) -> int:
-            return _BAND_INDEX.get(n.get("float_class") or "", -1)   # grey / None / unknown → -1
+    # Off-spine SCHEDULED floats → up to _SLACK_TIERS bands by tercile POSITION among the distinct
+    # off-spine floats, so the plot height stays bounded no matter how wide the float range is; a
+    # scheduled node with no float sorts to the top tier ("most slack / farthest from the chain").
+    _SLACK_TIERS = 3
+    _off_floats = sorted({round(float(n["tf_actual_hours"]), 6) for n in nodes
+                          if n.get("scheduled") and not _is_spine(n)
+                          and n.get("tf_actual_hours") is not None})
 
-        # Group by (band, start-hour column) so co-starting same-class nodes fan within their band.
-        groups: dict[tuple[int, float], list[dict]] = {}
-        for node in nodes:
-            groups.setdefault((_band(node), round(float(node["x"]), 6)), []).append(node)
-        # Spacing wide enough that the busiest fan (max |offset| ≈ half its size) never reaches the
-        # neighbouring band centre: size + 1 leaves ≥ 1 unit of clear air between adjacent bands.
-        max_in_group = max((len(g) for g in groups.values()), default=1)
-        spacing = float(max_in_group) + 1.0
-        for (band, _x), group in groups.items():
-            centre = band * spacing
-            for k, node in enumerate(sorted(group, key=_lane_priority)):  # stable → doc order in tie
-                node["y"] = centre + _fan(k)
-    else:
-        by_col: dict[float, list[dict]] = {}
-        for node in nodes:
-            by_col.setdefault(round(float(node["x"]), 6), []).append(node)
-        for column in by_col.values():
-            for k, node in enumerate(sorted(column, key=_lane_priority)):  # stable → doc order in tie
-                node["y"] = _fan(k)
+    def _slack_tier(tf) -> int:
+        if not _off_floats:
+            return 1
+        if tf is None:
+            return _SLACK_TIERS
+        rank = sum(1 for v in _off_floats if v < round(float(tf), 6))    # 0-based position
+        return min(_SLACK_TIERS, 1 + (rank * _SLACK_TIERS) // len(_off_floats))
+
+    def _band(n: dict) -> int:
+        if not n.get("scheduled"):
+            return -1                                 # grey / unscheduled → below the spine
+        if _is_spine(n):
+            return 0                                  # the constrained / CPM spine
+        return _slack_tier(n.get("tf_actual_hours"))  # 1.._SLACK_TIERS above the spine
+
+    # Group by (band, x-column) so co-located nodes fan within their band; spacing (below) keeps a
+    # fan from reaching a neighbouring band, and distinct x-columns never collide → no shared points.
+    groups: dict[tuple[int, float], list[dict]] = {}
+    for node in nodes:
+        groups.setdefault((_band(node), round(float(node["x"]), 6)), []).append(node)
+    # Spacing wide enough that the busiest fan (max |offset| ≈ half its size) never reaches the
+    # neighbouring band centre: size + 1 leaves ≥ 1 unit of clear air between adjacent bands.
+    max_in_group = max((len(g) for g in groups.values()), default=1)
+    spacing = float(max_in_group) + 1.0
+    for (band, _x), group in groups.items():
+        centre = band * spacing
+        for k, node in enumerate(sorted(group, key=_lane_priority)):  # stable → doc order in tie
+            node["y"] = centre + _fan(k)
 
     contention = [(p, s) for p, s in schedule.contention_edges
                   if p in id_set and s in id_set]
@@ -783,7 +1112,7 @@ def _task_slip(activity) -> dict:
     return {"lateness_vs_es": lateness, "contention_delay": delay,
             "other_gating": max(0.0, lateness - delay)}
 
-def _task_neighbors(raw_tree, schedule, task_id: str) -> dict:
+def _task_neighbors(raw_tree, schedule, task_id: str, start=None) -> dict:
     """Predecessor/successor slack-attribution rows for one task, fusing the plan's precedence
     edges (``_dependency_options`` — both successor schema forms) with each neighbor's timing/
     float from the run's ``ScheduledActivityDTO``s (keyed by task_id). Returns
@@ -793,7 +1122,12 @@ def _task_neighbors(raw_tree, schedule, task_id: str) -> dict:
     is the maximum (the latest finish that gated this task's eligibility). A successor row carries
     its ``lag_hours``, ``start_hour``, CPM slack, actual TF, and float class. A neighbor with no
     matching DTO (un-timed) is still listed, with ``None`` timing and ``is_driver=False``; preds
-    with an unknown finish never win the driver flag (``fs_ready is None``). Pure — no ``st``."""
+    with an unknown finish never win the driver flag (``fs_ready is None``).
+
+    ``start`` (the project-start datetime) adds wall-clock companions to the DATABLE instants only —
+    predecessors gain ``end_clock`` and ``fs_ready_clock``, successors gain ``start_clock`` (``""``
+    when the instant is ``None``); the ``lag`` / ``cpm_slack`` / ``tf_actual`` SPANS stay bare hours.
+    ``start=None`` reproduces the historical rows byte-for-byte. Pure — no ``st``."""
     by_task = {a.task_id: a for a in schedule.activities}
     deps = _dependency_options(raw_tree)
 
@@ -806,13 +1140,18 @@ def _task_neighbors(raw_tree, schedule, task_id: str) -> dict:
             continue
         a = by_task.get(d["predecessor"])
         end = a.end_hour if a is not None else None
-        preds.append({
+        fs_ready = (end + d["lag_hours"]) if end is not None else None
+        row = {
             "task_id": d["predecessor"], "lag_hours": d["lag_hours"], "end_hour": end,
-            "fs_ready": (end + d["lag_hours"]) if end is not None else None,
+            "fs_ready": fs_ready,
             "cpm_slack_hours": a.cpm_slack_hours if a is not None else None,
             "tf_actual_hours": a.tf_actual_hours if a is not None else None,
             "float_class": _float(a), "is_driver": False,
-        })
+        }
+        if start is not None:
+            row["end_clock"] = _fmt_clock(end, start)
+            row["fs_ready_clock"] = _fmt_clock(fs_ready, start)
+        preds.append(row)
     ready = [p["fs_ready"] for p in preds if p["fs_ready"] is not None]
     if ready:
         driving = max(ready)
@@ -825,13 +1164,17 @@ def _task_neighbors(raw_tree, schedule, task_id: str) -> dict:
         if d["predecessor"] != task_id:
             continue
         a = by_task.get(d["successor"])
-        succs.append({
+        start_hour = a.start_hour if a is not None else None
+        row = {
             "task_id": d["successor"], "lag_hours": d["lag_hours"],
-            "start_hour": a.start_hour if a is not None else None,
+            "start_hour": start_hour,
             "cpm_slack_hours": a.cpm_slack_hours if a is not None else None,
             "tf_actual_hours": a.tf_actual_hours if a is not None else None,
             "float_class": _float(a),
-        })
+        }
+        if start is not None:
+            row["start_clock"] = _fmt_clock(start_hour, start)
+        succs.append(row)
     return {"predecessors": preds, "successors": succs}
 
 def _saturated_skills(util, lo: float, hi: float) -> list[str]:
@@ -910,7 +1253,7 @@ def _chain_sets(schedule) -> dict:
 # so this pre-flight agrees with the engine's post-run _check_time_windows verdict.
 _WINDOW_TOL_HOURS = 1e-3 / 3600.0    # 1 ms in hours ~= 2.7778e-7
 
-def _window_preflight(raw_tree, schedule) -> dict:
+def _window_preflight(raw_tree, schedule, start=None) -> dict:
     """Per-task regulatory time-window compliance for one run, fusing each task's AUTHORED windows
     (payload ``time_windows`` rows ``{earliest, latest}``, hours from outage start) with the run's
     scheduled ``start_hour``/``end_hour`` (``ScheduledActivityDTO``). Replicates the engine's rule
@@ -927,8 +1270,13 @@ def _window_preflight(raw_tree, schedule) -> dict:
     "tol_hours": float, "rows": [{task_id, start_hour, end_hour, fits, n_windows, best_window,
     best_earliest, best_latest, start_short, end_over, windows}, ...]}`` -- rows are windowed tasks,
     violations first then by task_id. Reads only the multi-window list form (the GUI's domain); the
-    engine's legacy scalar window fields are not represented in the GUI plan. Pure -- arithmetic only,
-    no ``st``."""
+    engine's legacy scalar window fields are not represented in the GUI plan.
+
+    ``start`` (the project-start datetime) adds wall-clock companions to the DATABLE instants only --
+    ``start_clock``, ``end_clock``, ``best_earliest_clock``, ``best_latest_clock``, and a
+    ``windows_clock`` string (the ``[date -- date]`` form of the bare-hours ``windows``); the
+    ``start_short`` / ``end_over`` SPANS stay bare hours. ``start=None`` reproduces the historical rows
+    byte-for-byte. Pure -- arithmetic only, no ``st``."""
     tol = _WINDOW_TOL_HOURS
 
     def _windows_for(task) -> list[tuple[float, float]]:
@@ -961,13 +1309,21 @@ def _window_preflight(raw_tree, schedule) -> dict:
             misses.append((not fits_win, start_short + end_over, start_short, end_over, lo, hi))
         best = min(misses, key=lambda m: (m[0], m[1]))   # a fitting window first, else the closest one
         fits = not best[0]
-        rows.append({
+        row = {
             "task_id": a.task_id, "start_hour": a.start_hour, "end_hour": a.end_hour,
             "fits": fits, "n_windows": len(wins),
             "best_window": misses.index(best), "best_earliest": best[4], "best_latest": best[5],
             "start_short": best[2], "end_over": best[3],
             "windows": ", ".join(f"[{lo:g}h-{hi:g}h]" for lo, hi in wins),
-        })
+        }
+        if start is not None:
+            row["start_clock"] = _fmt_clock(a.start_hour, start)
+            row["end_clock"] = _fmt_clock(a.end_hour, start)
+            row["best_earliest_clock"] = _fmt_clock(best[4], start)
+            row["best_latest_clock"] = _fmt_clock(best[5], start)
+            row["windows_clock"] = ", ".join(
+                f"[{_fmt_clock(lo, start)} – {_fmt_clock(hi, start)}]" for lo, hi in wins)
+        rows.append(row)
 
     rows.sort(key=lambda r: (r["fits"], r["task_id"]))     # violations first, then stable by id
     violations = tuple(sorted(r["task_id"] for r in rows if not r["fits"]))
@@ -980,7 +1336,7 @@ def _window_preflight(raw_tree, schedule) -> dict:
     }
 
 def _replan_diff(original_schedule, replan_schedule, checkpoint_hour,
-                 tol=_WINDOW_TOL_HOURS) -> dict:
+                 start=None, tol=_WINDOW_TOL_HOURS) -> dict:
     """The RESIDUAL of a replan against its original run (Phase-5 Row 2, Results **Replan vs
     original** segment): full-outer-join the two schedules' activities by ``task_id`` and, for each
     task, report where it landed before vs after the as-of hour ``checkpoint_hour`` (T) and how far it
@@ -1003,8 +1359,13 @@ def _replan_diff(original_schedule, replan_schedule, checkpoint_hour,
         original-only tasks (present before, absent after).
 
     Rows are sorted by ``(new_start if in_replan else orig_start, task_id)`` — every row is in at least
-    one schedule, so that key is always a real number. Pure: reads two ``ScheduleDTO`` (or ``None``)
-    plus the scalar T, no ``st``/``services``/PRISM."""
+    one schedule, so that key is always a real number.
+
+    ``start`` (the project-start datetime) adds wall-clock companions to the DATABLE instants only —
+    ``orig_start_clock`` / ``orig_end_clock`` / ``new_start_clock`` / ``new_end_clock`` (``""`` when
+    the instant is ``None``); the ``start_delta`` / ``end_delta`` SPANS stay bare hours. ``start=None``
+    reproduces the historical rows byte-for-byte. Pure: reads two ``ScheduleDTO`` (or ``None``) plus
+    the scalar T, no ``st``/``services``/PRISM."""
     orig_by = {a.task_id: a for a in
                (original_schedule.activities if original_schedule is not None else ())}
     new_by = {a.task_id: a for a in
@@ -1039,12 +1400,18 @@ def _replan_diff(original_schedule, replan_schedule, checkpoint_hour,
         if moved:
             n_moved += 1
 
-        rows.append({
+        row = {
             "task_id": tid, "in_original": in_original, "in_replan": in_replan,
             "frozen": frozen, "orig_start": orig_start, "orig_end": orig_end,
             "new_start": new_start, "new_end": new_end,
             "start_delta": start_delta, "end_delta": end_delta, "moved": moved,
-        })
+        }
+        if start is not None:
+            row["orig_start_clock"] = _fmt_clock(orig_start, start)
+            row["orig_end_clock"] = _fmt_clock(orig_end, start)
+            row["new_start_clock"] = _fmt_clock(new_start, start)
+            row["new_end_clock"] = _fmt_clock(new_end, start)
+        rows.append(row)
 
     rows.sort(key=lambda r: (r["new_start"] if r["in_replan"] else r["orig_start"], r["task_id"]))
     return {
@@ -1186,8 +1553,8 @@ def _buffer_burn(runs, tol=_WINDOW_TOL_HOURS, *, chain_run_ids=None) -> dict:
     }
 
 def _graph_layout(fig, height: int, x_title: str | None = None, x_ticks: dict | None = None,
-                  x_range=None, rangeslider: bool = False) -> None:
-    """Common styling for a network-scatter figure: hidden axes, tight margins, no legend —
+                  x_range=None, rangeslider: bool = False, legend: bool = False) -> None:
+    """Common styling for a network-scatter figure: hidden axes, tight margins —
     so the nodes/edges read as a graph, not a chart. Mutates ``fig`` in place.
 
     ``x_title`` opts the x-axis back IN as a real measured scale (ticks + gridlines + this title):
@@ -1196,12 +1563,17 @@ def _graph_layout(fig, height: int, x_title: str | None = None, x_ticks: dict | 
     ``x_range`` sets the INITIAL visible x-window and ``rangeslider`` adds Plotly's overview/pan bar
     beneath the plot — together they let a long DAG be read in portions (drag the bar to pan/zoom)
     while the bar shows the whole extent for context; the caller sizes ``height`` to leave room for
-    it. The y-axis stays hidden throughout — it encodes float-class bands / fan lanes, not a numeric
-    quantity — so bottom margin grows only when an x-title is drawn."""
+    it. ``legend`` opts a compact horizontal legend back IN (above the plot) — the enriched Activity
+    DAG uses it to key node colors + edge types via proxy traces; default OFF so the relation graph
+    and every other caller stay legend-less. The y-axis stays hidden throughout — it encodes slack
+    bands / fan lanes, not a numeric quantity — so bottom margin grows only when an x-title is drawn."""
     fig.update_layout(
-        height=height, showlegend=False,
-        margin=dict(l=10, r=10, t=10, b=(40 if x_title else 10)),
+        height=height, showlegend=legend,
+        margin=dict(l=10, r=10, t=(46 if legend else 10), b=(40 if x_title else 10)),
         hovermode="closest", plot_bgcolor="rgba(0,0,0,0)", paper_bgcolor="rgba(0,0,0,0)")
+    if legend:
+        fig.update_layout(legend=dict(orientation="h", yanchor="bottom", y=1.02,
+                                      xanchor="left", x=0, font=dict(size=11)))
     hidden = dict(showgrid=False, zeroline=False, showticklabels=False)
     if x_title:
         xcfg = dict(showgrid=True, gridcolor="rgba(0,0,0,0.06)", zeroline=False,

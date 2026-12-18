@@ -11,10 +11,10 @@ from prismGui.app.components import _render_issues
 from prismGui.app.edit_model import _mode_options
 from prismGui.app.scenario_model import _add_resource_change, _current_schedule_payload, _mint_scenario
 from prismGui.app.plan_of_record_model import _por_chain_run_ids
-from prismGui.app.view_data import _FLOAT_CLASS_COLORS, _FRESHNESS_LABEL, _FRESHNESS_REASON_LABEL, _activity_graph_data, _activity_graph_enriched, _augmentation_candidates, _augmentation_delta, _buffer_burn, _chain_sets, _comparison_rows, _cpm_path_label, _dag_hover, _default_original_run_id, _disposition_rows, _gantt_rows, _graph_layout, _makespan_bar_rows, _mode_sweep_variants, _multi_gantt_rows, _provenance_rows, _replan_diff, _resource_util_rows, _saturated_skills, _scenario_hash_labels, _schedule_csv, _step_series, _sweep_rows, _task_neighbors, _task_slip, _window_preflight
+from prismGui.app.view_data import _DAY_BAND_FILL, _FLOAT_CLASS_COLORS, _FRESHNESS_LABEL, _FRESHNESS_REASON_LABEL, _NIGHT_BAND_FILL, _activity_graph_data, _activity_graph_enriched, _augmentation_candidates, _augmentation_delta, _buffer_burn, _chain_sets, _comparison_rows, _cpm_path_label, _dag_hover, _date_ticks, _day_bands, _default_original_run_id, _disposition_rows, _fmt_clock, _gantt_rows, _graph_layout, _makespan_bar_rows, _mode_sweep_variants, _multi_gantt_rows, _provenance_rows, _replan_diff, _resource_util_rows, _saturated_skills, _scenario_hash_labels, _schedule_csv, _step_series, _sweep_rows, _task_neighbors, _task_slip, _window_preflight
 
 
-def _render_plots(result) -> None:
+def _render_plots(result, meta=None) -> None:
     """Gantt + per-skill resource utilization on ONE shared, scrollable time axis.
 
     Builds a single Plotly figure (``make_subplots`` with ``shared_xaxes=True``) so the Gantt
@@ -23,10 +23,17 @@ def _render_plots(result) -> None:
     horizontal scrolling for long-horizon schedules. Fed by the streamlit-free ``_gantt_rows``
     / ``_resource_util_rows`` builders; Plotly is imported lazily (the discipline the former
     Altair charts followed) so the module still imports with neither Streamlit nor Plotly
-    installed. The Plots tab needs Plotly present in the run environment."""
+    installed. The Plots tab needs Plotly present in the run environment.
+
+    ``meta`` (the baseline ``PlanMeta``) opts in the wall-clock overlay: the bottom axis gets
+    calendar date ticks, the horizon is banded into alternating calendar days (with day/night
+    shift shading when ``working_hours_per_day < 24``), and each Gantt bar's hover names its
+    start/end instant. Hours stay the axis scale throughout — dates are added alongside. Absent
+    ``meta`` (or an un-anchored plan) leaves the original bare-hours rendering untouched."""
     import plotly.graph_objects as go
     from plotly.subplots import make_subplots
 
+    start = meta.start_date if meta is not None else None
     schedule = result.schedule
     g_rows = _gantt_rows(schedule)
     util = result.diagnostics.resource_utilization if result.diagnostics is not None else None
@@ -53,6 +60,8 @@ def _render_plots(result) -> None:
 
         # --- row 1: Gantt — one horizontal bar per activity ------------------
         for r in g_rows:
+            clock = (f"<br>{_fmt_clock(r['start'], start)} → {_fmt_clock(r['end'], start)}"
+                     if start is not None else "")
             fig.add_trace(
                 go.Bar(
                     x=[r["end"] - r["start"]], base=[r["start"]], y=[r["task"]],
@@ -62,7 +71,7 @@ def _render_plots(result) -> None:
                     opacity=1.0 if r["on_chain"] else 0.55, showlegend=False,
                     hovertemplate=(
                         f"<b>{r['task']}</b><br>start {r['start']:g}h · end {r['end']:g}h"
-                        f" · dur {r['duration']:g}h<br>float {r['float_class'] or '—'}"
+                        f" · dur {r['duration']:g}h{clock}<br>float {r['float_class'] or '—'}"
                         f"{' · on chain' if r['on_chain'] else ''}<extra></extra>")),
                 row=1, col=1)
         fig.update_yaxes(autorange="reversed", row=1, col=1)  # first activity on top
@@ -98,7 +107,31 @@ def _render_plots(result) -> None:
 
         # No range slider: pinned to the bottom x-axis, it swallowed the last (thin) skill row's
         # y-axis on resource-rich plans. Native drag-to-zoom on the shared x-axis covers long horizons.
-        fig.update_xaxes(title_text="hours since project start", row=n_rows, col=1)
+        # Wall-clock overlay (only with an anchor): label the shared bottom axis with calendar dates
+        # and wash the horizon into alternating calendar days (+ day/night shift shading), so a manager
+        # reads the schedule against real dates. The axis stays a real hours scale (tickmode="array" —
+        # the house convention), so every bar/step position is unchanged.
+        x_title = "hours since project start"
+        if start is not None:
+            starts = [r["start"] for r in g_rows] + [r["start_hour"] for r in u_rows]
+            ends = [r["end"] for r in g_rows] + [r["end_hour"] for r in u_rows]
+            min_h, max_h = min(starts, default=0.0), max(ends, default=0.0)
+            for b in _day_bands(start, min_h, max_h, meta.working_hours_per_day,
+                                meta.shift_start_hour):
+                fill = (_NIGHT_BAND_FILL if b["kind"] == "night"
+                        else _DAY_BAND_FILL[1] if b["kind"] == "day_odd" else _DAY_BAND_FILL[0])
+                if fill == "rgba(0,0,0,0.00)":
+                    continue                                   # transparent even-day: skip the shape
+                # xref="x" + yref="paper": one rect spanning the full stacked height, aligned to the
+                # shared x-axis (analog of add_hline's reference line; no add_vrect subplot precedent).
+                fig.add_shape(type="rect", xref="x", yref="paper", x0=b["x0"], x1=b["x1"],
+                              y0=0, y1=1, fillcolor=fill, line_width=0, layer="below")
+            ticks = _date_ticks(start, min_h, max_h)
+            if ticks["vals"]:
+                fig.update_xaxes(tickmode="array", tickvals=ticks["vals"],
+                                 ticktext=ticks["text"], row=n_rows, col=1)
+                x_title = "date (hover shows hours since project start)"
+        fig.update_xaxes(title_text=x_title, row=n_rows, col=1)
         fig.update_layout(
             height=int(sum(px) * 1.15) + 40, bargap=0.2,
             margin=dict(l=10, r=10, t=40, b=10),
@@ -107,29 +140,35 @@ def _render_plots(result) -> None:
         st.caption("Bar color = float class; faded bars are off the resource-constrained chain.")
 
     st.markdown("**Schedule**")
-    _render_schedule_table(schedule)
-    _render_schedule_export(schedule)
+    _render_schedule_table(schedule, start)
+    _render_schedule_export(schedule, start)
 
-def _render_schedule_table(schedule) -> None:
-    rows = [
-        {
-            "task": a.task_id,
-            "start (h)": a.start_hour,
-            "end (h)": a.end_hour,
+def _render_schedule_table(schedule, start=None) -> None:
+    """The schedule as an on-screen table. With ``start`` (the project-start datetime) each
+    activity gets ``start`` / ``end`` wall-clock columns beside the hour offsets; without it
+    the historical hours-only table is unchanged."""
+    def row(a) -> dict:
+        r = {"task": a.task_id, "start (h)": a.start_hour}
+        if start is not None:
+            r["start"] = _fmt_clock(a.start_hour, start)
+        r["end (h)"] = a.end_hour
+        if start is not None:
+            r["end"] = _fmt_clock(a.end_hour, start)
+        r.update({
             "duration (h)": a.duration,
             "delay (h)": a.delay_hours,
             "float": a.float_class.value if a.float_class is not None else "",
             "on chain": "★" if a.on_constrained_chain else "",
             "description": a.description or "",
-        }
-        for a in schedule.activities
-    ]
-    st.dataframe(rows, use_container_width=True, hide_index=True)
+        })
+        return r
+    st.dataframe([row(a) for a in schedule.activities],
+                 use_container_width=True, hide_index=True)
 
-def _render_schedule_export(schedule) -> None:
+def _render_schedule_export(schedule, start=None) -> None:
     st.download_button(
         "Download schedule (CSV)",
-        data=_schedule_csv(schedule),
+        data=_schedule_csv(schedule, start),
         file_name="prism_schedule.csv",
         mime="text/csv",
     )
@@ -190,6 +229,16 @@ def _render_results_header(result, session, baseline, run_config) -> None:
     c2.metric("CPM lower bound (h)", f"{s.cpm_lower_bound_hours:g}")
     c3.metric("Optimism gap (h)", f"{s.optimism_gap_hours:g}")
 
+    # Wall-clock reading of the two finish spans (makespan / CPM floor are offsets from the
+    # project start, so they ARE finish instants): a manager reads a return-to-service date, not
+    # an hour count. Hours stay the metrics above; this is the calendar companion. Anchor-guarded.
+    start = baseline.content.meta.start_date if baseline is not None else None
+    if start is not None:
+        st.caption(
+            f"Start {_fmt_clock(0.0, start)} · projected finish "
+            f"**{_fmt_clock(s.makespan_hours, start)}** · earliest possible "
+            f"{_fmt_clock(s.cpm_lower_bound_hours, start)}")
+
     # CPM (logical) critical path — the PATH behind the lower-bound number, distinct from the
     # resource-constrained chain the DAG/Gantt color red. Shown for any completed run.
     if s.cpm_critical_path:
@@ -231,12 +280,14 @@ def _render_activity_graph(session, baseline, result=None) -> None:
     precedence links as edges, fed by the MATERIALIZED current schedule (a scenario's duration
     override / emergent task is reflected). When ``result`` is a COMPLETED run whose schedule
     matches the CURRENT lineage, the graph is ENRICHED — nodes colored by float class, a "Layer
-    by" control lays them out (default **schedule**: x = actual start hour, y = float-class bands;
-    or dependency depth / CPM ES / LS), and the run's contention arcs ride the tooltip/overlay;
-    otherwise it degrades to the structural pre-run graph. Labels are dropped on large plans (kept
-    hover-only) so the picture stays legible."""
+    by" control lays them out (default **schedule**: x = actual start hour; or dependency depth /
+    CPM ES / LS), with y = distance from the constrained spine in every mode; the run's contention
+    arcs ride the tooltip/overlay; and a legend keys node colors + edge types. Otherwise it degrades
+    to the structural pre-run graph. Labels are dropped on large plans (kept hover-only) so the
+    picture stays legible."""
     import plotly.graph_objects as go
 
+    start = baseline.content.meta.start_date if baseline is not None else None
     scenario = session.get_scenario()
     payload, warning = _current_schedule_payload(baseline, scenario)
     if warning:
@@ -255,22 +306,23 @@ def _render_activity_graph(session, baseline, result=None) -> None:
             result, baseline=baseline, scenario=scenario) is Freshness.CURRENT
     )
 
-    layer_by = "topo"
+    layer_by = "schedule"
     if enrich:
-        # Default to the SCHEDULE layout: x = each task's ACTUAL start hour, y = its FLOAT CLASS as
-        # horizontal bands (critical spine at 0, slack classes above, grey below). This spreads the
-        # left-hand pile of equal-depth / equal-ES tasks along real start times and groups same-color
-        # tasks into rows — the layout the review asked for. The three CPM/topology layouts stay on
-        # offer: EARLIEST / LATEST start (CPM timeline — time monotonic along the critical path, so
-        # the gold spine is straight) and DEPENDENCY DEPTH (structural; can double back when a
-        # critical activity has no plan predecessors, e.g. example_30's T007 via a non-precedence
-        # critical link — offered, never the default).
+        # Default to the SCHEDULE layout: x = each task's ACTUAL start hour (distinct starts remapped to
+        # evenly-spaced columns so time-clustered tasks can't overlap — the tick labels carry the true
+        # hour). In EVERY layout y = distance from the constrained spine: the gold CPM (logical) path AND
+        # the resource-constrained chain both read as one straight horizontal SPINE at y=0, off-chain
+        # tasks fan ABOVE it by slack (nearer-critical lower), unscheduled below. EARLIEST / LATEST start
+        # put proportional CPM time on x (project start = 0) for when true distances matter — but the
+        # schedule's ready-at-0 tasks pile into one x-column there. DEPENDENCY DEPTH uses structural
+        # longest-path depth, which can DOUBLE BACK when a critical task is reached via a non-precedence
+        # link (e.g. example_30's T007). All four stay on the picker.
         layer_by = st.selectbox(
-            "Layer by", ["schedule", "es", "topo", "ls"], key="prism_dag_layer_by",
-            format_func=lambda m: {"schedule": "Schedule (start × float class)",
-                                   "topo": "Dependency depth", "es": "Earliest start (CPM)",
-                                   "ls": "Latest start (CPM)"}[m])
-        data = _activity_graph_enriched(payload, result.schedule, layer_by=layer_by)
+            "Layer by", ["schedule", "es", "ls", "topo"], key="prism_dag_layer_by",
+            format_func=lambda m: {"schedule": "Schedule time (actual start)",
+                                   "es": "Earliest start (CPM)", "ls": "Latest start (CPM)",
+                                   "topo": "Dependency depth"}[m])
+        data = _activity_graph_enriched(payload, result.schedule, layer_by=layer_by, start=start)
     else:
         data = _activity_graph_data(payload)
         st.caption("Structural (pre-run) graph — no completed run selected for the current "
@@ -291,7 +343,7 @@ def _render_activity_graph(session, baseline, result=None) -> None:
     fig = go.Figure()
     if ex:
         fig.add_trace(go.Scatter(x=ex, y=ey, mode="lines", line=dict(color="#b0b7c3", width=1),
-                                 hoverinfo="skip"))
+                                 hoverinfo="skip", showlegend=False))
     # Resource-contention overlay: the arcs the constrained schedule ADDED beyond plan precedence,
     # drawn dashed-red beneath the nodes (endpoints already filtered to known ids by the builder).
     cx: list = []
@@ -300,7 +352,7 @@ def _render_activity_graph(session, baseline, result=None) -> None:
         cx += [by_id[src]["x"], by_id[dst]["x"], None]
         cy += [by_id[src]["y"], by_id[dst]["y"], None]
     if cx:
-        fig.add_trace(go.Scatter(x=cx, y=cy, mode="lines", hoverinfo="skip",
+        fig.add_trace(go.Scatter(x=cx, y=cy, mode="lines", hoverinfo="skip", showlegend=False,
                                  line=dict(color="#d62728", width=1, dash="dash")))
     # CPM (logical) critical-path overlay: the path behind the lower-bound number, drawn solid gold
     # beneath the nodes. Distinct from the red constrained-chain node coloring and the dashed-red
@@ -311,7 +363,7 @@ def _render_activity_graph(session, baseline, result=None) -> None:
         px += [by_id[src]["x"], by_id[dst]["x"], None]
         py += [by_id[src]["y"], by_id[dst]["y"], None]
     if px:
-        fig.add_trace(go.Scatter(x=px, y=py, mode="lines", hoverinfo="skip",
+        fig.add_trace(go.Scatter(x=px, y=py, mode="lines", hoverinfo="skip", showlegend=False,
                                  line=dict(color="#f1c40f", width=2.5)))
     show_labels = len(nodes) <= 60          # cap labels; hover always carries the detail
     enriched = data.get("enriched", False)
@@ -320,67 +372,98 @@ def _render_activity_graph(session, baseline, result=None) -> None:
         x=[n["x"] for n in nodes], y=[n["y"] for n in nodes],
         mode="markers+text" if show_labels else "markers",
         text=[n["label"] for n in nodes] if show_labels else None,
-        textposition="top center",
+        textposition="top center", textfont=dict(size=11),
         marker=dict(size=18, color=marker_color, line=dict(color="#0d3b66", width=1)),
         hovertext=[_dag_hover(n) for n in nodes],
-        hoverinfo="text"))
-    # A wide DAG (many x-columns) can't fit legibly at once, so window it and add an overview /
-    # pan bar (range-slider) beneath the plot to navigate portions. ``x_columns`` is post-remap:
-    # even ordinal columns in schedule mode, real CPM-time values in es/ls — so the same count-based
-    # windowing works for every mode. Small graphs (≤ WINDOW_COLS columns) show whole, no bar.
-    WINDOW_COLS = 24
+        hoverinfo="text", showlegend=False))
+    # Legend (enriched only): the node trace uses a color ARRAY and the edges are single multi-point
+    # traces, so neither can label itself — draw invisible PROXY traces (``x=[None]``) that carry the
+    # legend swatches instead, one per element ACTUALLY drawn. Edge types first (line swatches), then
+    # the node float classes present in this run (marker swatches, keyed off the exact node palette).
+    if enriched:
+        def _legend_line(name: str, color: str, dash=None, width=2):
+            fig.add_trace(go.Scatter(x=[None], y=[None], mode="lines", name=name,
+                                     line=dict(color=color, width=width, dash=dash)))
+
+        def _legend_marker(name: str, color: str):
+            fig.add_trace(go.Scatter(x=[None], y=[None], mode="markers", name=name,
+                                     marker=dict(size=12, color=color,
+                                                 line=dict(color="#0d3b66", width=1))))
+
+        if ex:
+            _legend_line("Precedence", "#b0b7c3", width=1)
+        if px:
+            _legend_line("CPM critical path", "#f1c40f", width=2.5)
+        if cx:
+            _legend_line("Contention arc", "#d62728", dash="dash", width=1)
+        _CLASS_LABEL = {"critical": "Critical / constrained", "zero_float": "Zero float",
+                        "positive_float": "Positive float", "": "Unscheduled"}
+        present = {n.get("float_class") or "" for n in nodes}
+        for key in ("critical", "zero_float", "positive_float", ""):
+            if key in present:
+                _legend_marker(_CLASS_LABEL[key], _FLOAT_CLASS_COLORS[key])
+    # Sizing & scrolling. A DAG that fits the page renders squeeze-to-fit (full width, no scroll —
+    # every current small example). A BIG one — an outage with hundreds of activities — is instead
+    # sized to its NATURAL extent (px per time-column across, px per y-lane down) and dropped in a
+    # fixed-height, ``overflow:auto`` container so a HORIZONTAL *and* a VERTICAL scroll bar engage:
+    # the nodes keep a legible size and the user scrolls the panel rather than squinting at a graph
+    # squeezed into the page width. ``x_columns`` is post-remap (even ordinals in schedule mode, real
+    # CPM-time in es/ls), so its count is a fair width proxy for every mode. (No range-slider overview
+    # bar — its squished full-graph thumbnail read as a confusing "second DAG" with every node atop.)
+    COL_PX, LANE_PX, VIEWPORT_PX, FIT_W = 46, 36, 640, 1000
     cols = data.get("x_columns") or sorted({n["x"] for n in nodes})
-    use_slider = enriched and len(cols) > WINDOW_COLS
-    x_range = None
-    if use_slider:
-        lo, hi = cols[0], cols[WINDOW_COLS - 1]          # first WINDOW_COLS columns
-        pad = max(0.5, (hi - lo) * 0.02)
-        x_range = [lo - pad, hi + pad]
-    # Height: keep the graph readable if the bands stack tall (light auto-scale off the y-extent),
-    # and leave room for the overview bar when it is shown.
     ys = [n["y"] for n in nodes]
     y_span = (max(ys) - min(ys)) if ys else 1.0
-    height = max(460, int(24 * y_span) + 80) + (120 if use_slider else 0)
+    natural_w = len(cols) * COL_PX
+    # ~36 px per y-lane leaves room for a node's (top-centre) label to clear the marker one lane up —
+    # the fix for labels landing on the node above in a fanned column. Same height in fit and scroll
+    # mode; the 460 floor keeps small DAGs from spreading too thin.
+    natural_h = max(460, int(LANE_PX * (y_span + 2)))
+    overflow_x = enriched and natural_w > FIT_W
+    overflow_y = enriched and natural_h > VIEWPORT_PX
+    scroll = overflow_x or overflow_y
     # Schedule mode alone puts a measured quantity (start hour) on x, so reveal + label that axis;
     # the CPM/topology modes stay a pure node-graph with both axes hidden.
+    # Schedule mode alone puts a measured quantity on x; when anchored its tick labels are calendar
+    # dates (the enriched builder dated the x_ticks text in place), else the true start hour.
+    sched_x_title = ("start date (project time, evenly spaced)" if start is not None
+                     else "start hour (project time, evenly spaced)")
     _graph_layout(
-        fig, height=height,
-        x_title="start hour (project time, evenly spaced)" if layer_by == "schedule" else None,
-        x_ticks=data.get("x_ticks") if layer_by == "schedule" else None,
-        x_range=x_range, rangeslider=use_slider)
-    if use_slider:
-        st.caption(f"Large DAG — showing the first {WINDOW_COLS} of {len(cols)} time columns. "
-                   f"Drag the **overview bar** beneath the plot to pan / zoom to any portion.")
-    if enriched and (cx or px):
-        parts = ["Grey = plan precedence"]
-        if cx:
-            parts.append("dashed red = resource-contention arcs added beyond precedence")
-        parts.append("node color = float class (red critical / orange zero / green positive)")
+        fig, height=natural_h, legend=enriched,
+        x_title=sched_x_title if layer_by == "schedule" else None,
+        x_ticks=data.get("x_ticks") if layer_by == "schedule" else None)
+    if overflow_x:
+        fig.update_layout(width=natural_w)               # explicit width > panel ⇒ horizontal scroll
+    if enriched:
+        # The legend keys the colors now; the caption carries only the POSITION reading and the one
+        # honest caveat (a CPM-critical task can carry resource slack yet still sits on the spine,
+        # because the spine is chain MEMBERSHIP, not float class — so the gold line never weaves).
         if layer_by == "schedule":
-            # x = actual start hour, y = float-class band. The gold CPM overlay can WEAVE between
-            # bands here (unlike the es/ls spine): a task can be on the LOGICAL critical path yet
-            # carry resource slack in the constrained schedule → a non-critical float class → a
-            # different band. That is honest, and pointing to es/ls keeps the straight-spine reading.
-            if px:
-                parts.insert(1, "gold = CPM (logical) critical path")
-            st.caption(" · ".join(parts)
-                       + ". Position: **x = start hour** (distinct starts spaced *evenly*, not "
-                         "proportionally — the tick labels carry the real hour), **y = float class** "
-                         "in bands — critical on the centre row (y≈0), zero- / positive-float above, "
-                         "unscheduled below; same-color tasks read as a row and co-starting tasks "
-                         "fan within their band. (The gold path can cross bands here — a logically-"
-                         "critical task may still have resource slack; the **Earliest / Latest "
-                         "start** layouts straighten it into a spine and keep proportional time.)")
+            _real = "date" if start is not None else "hour"
+            x_note = ("**x = start " + _real + "** (distinct starts spaced *evenly*, not "
+                      "proportionally — the tick labels carry the real " + _real + ")")
         else:
-            if px:
-                parts.insert(1, "gold = CPM (logical) critical path — pinned to a straight y=0 spine")
-            st.caption(" · ".join(parts)
-                       + ". Off-path tasks fan above / below the spine; constrained-chain tasks sit "
-                         "nearest it. Use **Layer by** to switch the x-axis (schedule start / earliest "
-                         "start / dependency depth / latest start).")
+            x_note = ("**x = " + {"es": "earliest start", "ls": "latest start",
+                                  "topo": "dependency depth"}[layer_by] + "**")
+        st.caption(f"Position: {x_note}; **y = distance from the constrained spine** — the CPM path "
+                   "and the resource-constrained chain share the straight centre line (y≈0), off-chain "
+                   "tasks fan *above* it by slack (nearer-critical lower), unscheduled *below*. A task "
+                   "can be CPM-critical yet carry resource slack — it still sits on the spine. Use "
+                   "**Layer by** to switch the x-axis.")
     if data["has_cycle"]:
         st.warning("The dependency graph contains a cycle — the layout is approximate.")
-    st.plotly_chart(fig, use_container_width=True)
+    if scroll:
+        # ``overflow:auto`` panel — the fixed height clips the tall extent (vertical scroll) and the
+        # explicit figure width (set above) overflows the panel width (horizontal scroll). When only
+        # the height overflows we still stretch to the panel width; +24px gutters the horizontal bar.
+        panel_h = VIEWPORT_PX if overflow_y else natural_h + 24
+        with st.container(height=panel_h):
+            st.plotly_chart(fig, use_container_width=not overflow_x)
+        st.caption(f"Large DAG — {len(nodes)} tasks across {len(cols)} time columns. "
+                   "**Scroll inside the panel** (horizontal + vertical) to navigate; "
+                   "zoom / reset with the toolbar.")
+    else:
+        st.plotly_chart(fig, use_container_width=True)
 
 def _render_task_inspector(session, baseline, result) -> None:
     """Per-task drill-down — "why isn't this task starting sooner?" — built ENTIRELY from the
@@ -407,6 +490,7 @@ def _render_task_inspector(session, baseline, result) -> None:
     activity = by_task[task_id]
 
     # --- summary: self-consistent from the run's own schedule; shown regardless of freshness -----
+    start = baseline.content.meta.start_date if baseline is not None else None
     if activity.description:
         st.caption(activity.description)
     c1, c2, c3 = st.columns(3)
@@ -416,6 +500,15 @@ def _render_task_inspector(session, baseline, result) -> None:
 
     def _h(v):
         return "—" if v is None else f"{v:g}"
+
+    # Wall-clock companion for the two datable instants (start/end) + the CPM ES/LS instants;
+    # duration/slack/TF stay hours. Anchor-guarded — hours remain the metrics/caption above.
+    if start is not None:
+        st.caption(
+            f"Wall-clock — start **{_fmt_clock(activity.start_hour, start)}** · "
+            f"end **{_fmt_clock(activity.end_hour, start)}**  ·  "
+            f"ES {_fmt_clock(activity.es_hours, start) or '—'} · "
+            f"LS {_fmt_clock(activity.ls_hours, start) or '—'} (CPM)")
 
     st.caption(
         f"CPM: ES {_h(activity.es_hours)} · LS {_h(activity.ls_hours)} · "
@@ -430,7 +523,8 @@ def _render_task_inspector(session, baseline, result) -> None:
     if slip["lateness_vs_es"] is None:
         st.caption("No CPM early start recorded for this task — slip decomposition unavailable.")
     elif slip["lateness_vs_es"] <= 0:
-        st.success(f"Starts at its CPM-earliest ({activity.start_hour:g} h) — no slip.")
+        clk = f", {_fmt_clock(activity.start_hour, start)}" if start is not None else ""
+        st.success(f"Starts at its CPM-earliest ({activity.start_hour:g} h{clk}) — no slip.")
     else:
         st.markdown(
             f"**Slip:** started {activity.start_hour:g} h vs CPM-earliest {activity.es_hours:g} h "
@@ -449,19 +543,35 @@ def _render_task_inspector(session, baseline, result) -> None:
         st.caption("Dependency attribution hidden — the selected run isn't current for the current "
                    "schedule (re-run, or revert edits, to align them).")
     else:
-        neighbors = _task_neighbors(payload, schedule, task_id)
+        neighbors = _task_neighbors(payload, schedule, task_id, start=start)
         preds, succs = neighbors["predecessors"], neighbors["successors"]
+
+        def _prow(p) -> dict:
+            r = {"★": "★" if p["is_driver"] else "", "task": p["task_id"],
+                 "lag (h)": p["lag_hours"], "end (h)": p["end_hour"]}
+            if start is not None:
+                r["end"] = p["end_clock"]
+            r["FS-ready (h)"] = p["fs_ready"]
+            if start is not None:
+                r["FS-ready"] = p["fs_ready_clock"]
+            r.update({"CPM slack (h)": p["cpm_slack_hours"],
+                      "actual TF (h)": p["tf_actual_hours"], "float": p["float_class"] or ""})
+            return r
+
+        def _srow(s) -> dict:
+            r = {"task": s["task_id"], "lag (h)": s["lag_hours"], "start (h)": s["start_hour"]}
+            if start is not None:
+                r["start"] = s["start_clock"]
+            r.update({"CPM slack (h)": s["cpm_slack_hours"], "actual TF (h)": s["tf_actual_hours"],
+                      "float": s["float_class"] or ""})
+            return r
+
         st.markdown("**Predecessors**")
         if not preds:
             st.caption("None — this task has no predecessors in the current plan.")
         else:
-            st.dataframe(
-                [{"★": "★" if p["is_driver"] else "", "task": p["task_id"],
-                  "lag (h)": p["lag_hours"], "end (h)": p["end_hour"],
-                  "FS-ready (h)": p["fs_ready"], "CPM slack (h)": p["cpm_slack_hours"],
-                  "actual TF (h)": p["tf_actual_hours"], "float": p["float_class"] or ""}
-                 for p in preds],
-                use_container_width=True, hide_index=True)
+            st.dataframe([_prow(p) for p in preds],
+                         use_container_width=True, hide_index=True)
             drivers = [p["task_id"] for p in preds if p["is_driver"]]
             if drivers:
                 st.caption("★ finish-driving predecessor(s) — latest finish-to-start ready time, "
@@ -470,12 +580,8 @@ def _render_task_inspector(session, baseline, result) -> None:
         if not succs:
             st.caption("None — nothing in the current plan depends on this task.")
         else:
-            st.dataframe(
-                [{"task": s["task_id"], "lag (h)": s["lag_hours"], "start (h)": s["start_hour"],
-                  "CPM slack (h)": s["cpm_slack_hours"], "actual TF (h)": s["tf_actual_hours"],
-                  "float": s["float_class"] or ""}
-                 for s in succs],
-                use_container_width=True, hide_index=True)
+            st.dataframe([_srow(s) for s in succs],
+                         use_container_width=True, hide_index=True)
 
     # --- aggregate resource pressure over the wait window (heuristic, NOT task-attributed) -------
     if activity.delay_hours and activity.delay_hours > 0:
@@ -563,6 +669,7 @@ def _render_window_preflight(session, baseline, result) -> None:
     if not schedule.activities:
         st.info("This run scheduled no activities to check.")
         return
+    start = baseline.content.meta.start_date if baseline is not None else None
     scenario = session.get_scenario()
     payload, warning = _current_schedule_payload(baseline, scenario)
     current = (
@@ -575,7 +682,7 @@ def _render_window_preflight(session, baseline, result) -> None:
                    "schedule (re-run, or revert edits, to align the scheduled times with the plan's "
                    "windows).")
         return
-    pf = _window_preflight(payload, schedule)
+    pf = _window_preflight(payload, schedule, start)
     if pf["n_windowed"] == 0:
         st.info("No task in this plan declares a regulatory time window — nothing to pre-flight.")
         return
@@ -588,32 +695,46 @@ def _render_window_preflight(session, baseline, result) -> None:
         st.warning(f"**{pf['n_violations']} task(s) violate their time window(s):** "
                    f"{', '.join(pf['violations'])} — scheduled outside every authored window "
                    "(start before earliest, or finish after latest).")
-    st.dataframe(
-        [{"task": r["task_id"], "fits": "✓" if r["fits"] else "✗",
-          "start (h)": r["start_hour"], "end (h)": r["end_hour"],
-          "nearest window": f"[{r['best_earliest']:g}–{r['best_latest']:g}]",
-          "start early (h)": r["start_short"] or "", "finish late (h)": r["end_over"] or "",
-          "# windows": r["n_windows"], "all windows": r["windows"]}
-         for r in pf["rows"]],
-        use_container_width=True, hide_index=True)
+    def _wrow(r) -> dict:
+        d = {"task": r["task_id"], "fits": "✓" if r["fits"] else "✗", "start (h)": r["start_hour"]}
+        if start is not None:
+            d["start"] = r["start_clock"]
+        d["end (h)"] = r["end_hour"]
+        if start is not None:
+            d["end"] = r["end_clock"]
+        d["nearest window"] = f"[{r['best_earliest']:g}–{r['best_latest']:g}]"
+        if start is not None:
+            d["nearest window (dates)"] = f"[{r['best_earliest_clock']} – {r['best_latest_clock']}]"
+        d.update({"start early (h)": r["start_short"] or "", "finish late (h)": r["end_over"] or "",
+                  "# windows": r["n_windows"], "all windows": r["windows"]})
+        if start is not None:
+            d["all windows (dates)"] = r["windows_clock"]
+        return d
+    st.dataframe([_wrow(r) for r in pf["rows"]], use_container_width=True, hide_index=True)
+    anchor = ("Windows are hours from outage start, with wall-clock date companions alongside."
+              if start is not None else "Windows are hours from outage start (not dates).")
     st.caption("A task is compliant if it fits ANY one of its authored windows (start ≥ earliest and "
-               "finish ≤ latest), matching the engine's post-run audit with a 1 ms grace. Windows are "
-               "hours from outage start (not dates). Computed directly from the schedule — available "
-               "without running the full audit; the DTOs otherwise expose only an aggregate count.")
+               "finish ≤ latest), matching the engine's post-run audit with a 1 ms grace. " + anchor +
+               " Computed directly from the schedule — available without running the full audit; the "
+               "DTOs otherwise expose only an aggregate count.")
 
 # --- Phase-4 chart helpers: the deferred visual half shared by the three orchestration views. Both
 #     take the same ``labeled_results`` primitive — a list of ``(label, RunResult)`` — so Compare /
 #     Augment / Sweep feed them from the DTOs they already hold. Plotly is imported lazily (the
 #     _render_plots discipline) so the module still imports with neither Streamlit nor Plotly present;
 #     the pure ``_makespan_bar_rows`` / ``_multi_gantt_rows`` builders do the streamlit-free shaping. ---
-def _render_makespan_bars(labeled_results) -> None:
+def _render_makespan_bars(labeled_results, start=None) -> None:
     """Overlaid makespan bar chart: one stacked horizontal bar per run — a CPM lower-bound floor plus
     the optimism-gap segment on top, so the total width is the makespan and the split shows how much is
     the irreducible critical-path floor vs resource-induced slack. The shortest bar(s) are outlined
-    green and flagged. Runs that did not complete (no schedule) are named in a caption, not charted."""
+    green and flagged. Runs that did not complete (no schedule) are named in a caption, not charted.
+
+    ``start`` (the project-start datetime) opts in the wall-clock companions: the CPM-floor hover names
+    its floor-finish instant and each bar's makespan annotation names its projected-finish date. The
+    x-axis stays a bare hours scale (the optimism-gap segment is a span); hours remain everywhere."""
     import plotly.graph_objects as go
 
-    rows = _makespan_bar_rows(labeled_results)
+    rows = _makespan_bar_rows(labeled_results, start)
     charted = [r for r in rows if r["makespan_hours"] is not None]
     if not charted:
         st.caption("No completed runs to chart.")
@@ -623,20 +744,27 @@ def _render_makespan_bars(labeled_results) -> None:
     line_colors = ["#2ecc71" if r["is_best"] else "#111" for r in charted]
     line_widths = [2.5 if r["is_best"] else 1.0 for r in charted]
     fig = go.Figure()
+    floor_hover = "%{y}<br>CPM lower bound %{x:g} h"
+    if start is not None:
+        floor_hover += " (%{customdata})"
     fig.add_trace(go.Bar(
         y=labels, x=[r["cpm_lower_bound_hours"] for r in charted], orientation="h", name="CPM floor",
         marker_color="#3498db", marker_line_color=line_colors, marker_line_width=line_widths,
-        hovertemplate="%{y}<br>CPM lower bound %{x:g} h<extra></extra>"))
+        customdata=([r["cpm_lower_bound_clock"] for r in charted] if start is not None else None),
+        hovertemplate=floor_hover + "<extra></extra>"))
     fig.add_trace(go.Bar(
         y=labels, x=[r["optimism_gap_hours"] for r in charted], orientation="h", name="optimism gap",
         marker_color=_FLOAT_CLASS_COLORS["zero_float"], marker_line_color=line_colors,
         marker_line_width=line_widths,
         hovertemplate="%{y}<br>optimism gap %{x:g} h<extra></extra>"))
     for r in charted:  # makespan total at each bar's end; the shortest is flagged
+        clk = f" ({r['makespan_clock']})" if (start is not None and r.get("makespan_clock")) else ""
+        label_txt = f"  {r['makespan_hours']:g} h{clk}"
+        if r["is_best"]:
+            label_txt += " ◄ shortest"
         fig.add_annotation(
             x=r["makespan_hours"], y=r["label"], xanchor="left", showarrow=False,
-            text=(f"  {r['makespan_hours']:g} h ◄ shortest" if r["is_best"]
-                  else f"  {r['makespan_hours']:g} h"),
+            text=label_txt,
             font=dict(color="#2ecc71" if r["is_best"] else "#444"))
     fig.update_layout(
         barmode="stack", height=90 + 46 * len(charted), margin=dict(l=10, r=90, t=30, b=10),
@@ -649,16 +777,23 @@ def _render_makespan_bars(labeled_results) -> None:
     if dropped:
         st.caption(f"Not charted (no schedule): {', '.join(dropped)}.")
 
-def _render_multi_gantt(labeled_results) -> None:
+def _render_multi_gantt(labeled_results, meta=None) -> None:
     """Aligned multi-run Gantt: one faceted subplot per run over the shared "hours since project start"
     x-axis (every run's times are hour-offsets from 0, so no alignment transform is needed), bars
     colored by float class exactly as the single-run Plots Gantt and a range slider on the bottom axis.
     Runs with no scheduled activities (a FAILED run, or an empty schedule) are named in a caption, not
-    faceted."""
+    faceted.
+
+    ``meta`` (the baseline ``PlanMeta``) opts in the wall-clock overlay — the twin of the single-run
+    Plots Gantt: each bar's hover names its start/end instant, the shared bottom axis gets calendar
+    date ticks, and the horizon is washed into alternating calendar days (+ day/night shift shading
+    when ``working_hours_per_day < 24``). The axis stays a real hours scale (tickmode="array"); absent
+    ``meta`` the original bare-hours rendering is untouched."""
     import plotly.graph_objects as go
     from plotly.subplots import make_subplots
 
-    rows = _multi_gantt_rows(labeled_results)
+    start = meta.start_date if meta is not None else None
+    rows = _multi_gantt_rows(labeled_results, start)
     labels = list(dict.fromkeys(r["run_label"] for r in rows))  # facet order = run order, deduped
     if not labels:
         st.caption("No scheduled activities to chart.")
@@ -669,6 +804,7 @@ def _render_multi_gantt(labeled_results) -> None:
                         subplot_titles=labels)
     for i, label in enumerate(labels, start=1):
         for r in (row for row in rows if row["run_label"] == label):
+            clock = (f"<br>{r['start_clock']} → {r['end_clock']}" if r.get("start_clock") else "")
             fig.add_trace(
                 go.Bar(
                     x=[r["end"] - r["start"]], base=[r["start"]], y=[r["task"]],
@@ -678,11 +814,31 @@ def _render_multi_gantt(labeled_results) -> None:
                     opacity=1.0 if r["on_chain"] else 0.55, showlegend=False,
                     hovertemplate=(
                         f"<b>{r['task']}</b><br>start {r['start']:g}h · end {r['end']:g}h"
-                        f" · dur {r['duration']:g}h<br>float {r['float_class'] or '—'}"
+                        f" · dur {r['duration']:g}h{clock}<br>float {r['float_class'] or '—'}"
                         f"{' · on chain' if r['on_chain'] else ''}<extra></extra>")),
                 row=i, col=1)
         fig.update_yaxes(autorange="reversed", row=i, col=1)  # first activity on top
-    fig.update_xaxes(title_text="hours since project start", row=n, col=1)
+    # Wall-clock overlay (only with an anchor): date the shared bottom axis and wash the horizon into
+    # alternating calendar days (+ day/night shift shading) — the twin of the single-run Plots Gantt.
+    # xref="x" + yref="paper" spans the full stacked height over the shared x-axis (same idiom as
+    # _render_plots). The axis stays a real hours scale, so every bar position is unchanged.
+    x_title = "hours since project start"
+    if start is not None and rows:
+        min_h = min(r["start"] for r in rows)
+        max_h = max(r["end"] for r in rows)
+        for b in _day_bands(start, min_h, max_h, meta.working_hours_per_day, meta.shift_start_hour):
+            fill = (_NIGHT_BAND_FILL if b["kind"] == "night"
+                    else _DAY_BAND_FILL[1] if b["kind"] == "day_odd" else _DAY_BAND_FILL[0])
+            if fill == "rgba(0,0,0,0.00)":
+                continue                                   # transparent even-day: skip the shape
+            fig.add_shape(type="rect", xref="x", yref="paper", x0=b["x0"], x1=b["x1"],
+                          y0=0, y1=1, fillcolor=fill, line_width=0, layer="below")
+        ticks = _date_ticks(start, min_h, max_h)
+        if ticks["vals"]:
+            fig.update_xaxes(tickmode="array", tickvals=ticks["vals"],
+                             ticktext=ticks["text"], row=n, col=1)
+            x_title = "date (hover shows hours since project start)"
+    fig.update_xaxes(title_text=x_title, row=n, col=1)
     fig.update_xaxes(rangeslider=dict(visible=True, thickness=0.06), row=n, col=1)
     fig.update_layout(height=120 + 160 * n, bargap=0.2, margin=dict(l=10, r=10, t=40, b=10))
     st.plotly_chart(fig, use_container_width=True)
@@ -706,6 +862,9 @@ def _render_run_comparison(session, baseline, run_config) -> None:
         st.info("Run at least two schedules to compare them here (sidebar → Run).")
         return
 
+    # Wall-clock anchor (dual, never replace): the comparison table + makespan bars + aligned Gantt
+    # gain finish-date companions when the baseline carries a start_date. start=None ⇒ hours only.
+    start = baseline.content.meta.start_date if baseline is not None else None
     scenario_labels = _scenario_hash_labels(session.list_scenarios())
 
     def _label(run_id):
@@ -729,7 +888,7 @@ def _render_run_comparison(session, baseline, run_config) -> None:
         for r in selected
     }
     st.dataframe(
-        _comparison_rows(selected, scenario_labels, freshness_by_run),
+        _comparison_rows(selected, scenario_labels, freshness_by_run, start=start),
         use_container_width=True, hide_index=True)
     st.caption(
         "Freshness is relative to the currently selected baseline / scenario / run config. A scenario "
@@ -741,9 +900,9 @@ def _render_run_comparison(session, baseline, run_config) -> None:
     # --- charts: overlaid makespan bars + an aligned multi-run Gantt over the compared runs ---
     labeled = [(_label(r.run_id), r) for r in selected]
     st.markdown("**Makespan**")
-    _render_makespan_bars(labeled)
+    _render_makespan_bars(labeled, start=start)
     with st.expander("Aligned Gantt", expanded=False):
-        _render_multi_gantt(labeled)
+        _render_multi_gantt(labeled, meta=baseline.content.meta if baseline is not None else None)
 
 def _render_replan_vs_original(session, baseline, result, run_config) -> None:
     """Original-vs-replanned comparison (Phase-5 Row 2, Results **Replan vs original** segment): show
@@ -756,6 +915,10 @@ def _render_replan_vs_original(session, baseline, result, run_config) -> None:
     dispatch gate. GUI-only: every number is read off the stored ``RunResult`` DTOs — no engine call, no
     session-API change (mirrors ``_render_run_comparison``, reusing its label + chart helpers)."""
     T = result.provenance.checkpoint_hour
+    # Wall-clock anchor (dual, never replace): the as-of T captions, headline delta, per-task residual,
+    # makespan bars and aligned Gantt gain date companions when start_date is set. start=None ⇒ hours only.
+    start = baseline.content.meta.start_date if baseline is not None else None
+    _asof_clk = f" ({_fmt_clock(T, start)})" if start is not None else ""
     runs = session.list_run_results()
     candidates = [r for r in runs
                   if r.run_id != result.run_id and r.status is RunResultStatus.COMPLETED]
@@ -787,8 +950,8 @@ def _render_replan_vs_original(session, baseline, result, run_config) -> None:
     same_plan = original.provenance.effective_plan_hash == result.provenance.effective_plan_hash
     same_config = original.provenance.run_config_hash == result.provenance.run_config_hash
     if same_plan and same_config:
-        st.caption(f"Comparing the replan (as-of hour {T:g} h) against a matching original run — the "
-                   "frozen prefix aligns, so the tail is a clean residual of the deltas applied at T.")
+        st.caption(f"Comparing the replan (as-of hour {T:g} h{_asof_clk}) against a matching original run "
+                   "— the frozen prefix aligns, so the tail is a clean residual of the deltas applied at T.")
     else:
         differ = " and ".join(
             w for w, ok in (("plan", same_plan), ("run config", same_config)) if not ok)
@@ -797,15 +960,16 @@ def _render_replan_vs_original(session, baseline, result, run_config) -> None:
 
     # Headline metric delta (before = original, after = replan).
     st.markdown("**Headline metrics**")
-    st.dataframe(_augmentation_delta(original, result), use_container_width=True, hide_index=True)
+    st.dataframe(_augmentation_delta(original, result, start=start),
+                 use_container_width=True, hide_index=True)
 
     # The residual: per-task frozen/rescheduled split + slip.
-    d = _replan_diff(original.schedule, result.schedule, T)
+    d = _replan_diff(original.schedule, result.schedule, T, start=start)
     st.markdown("**Per-task residual**")
     st.caption(
         f"{d['n_frozen']} frozen · {d['n_rescheduled']} rescheduled · {d['n_moved']} moved · "
         f"{d['n_emergent']} emergent · {d['n_dropped']} dropped "
-        f"(frozen = starts before the as-of hour {T:g} h).")
+        f"(frozen = starts before the as-of hour {T:g} h{_asof_clk}).")
     st.dataframe(d["rows"], use_container_width=True, hide_index=True)
 
     # Provenance for both runs (the replan side carries the "As-of hour" row).
@@ -816,9 +980,9 @@ def _render_replan_vs_original(session, baseline, result, run_config) -> None:
     # Charts: overlaid makespan bars + an aligned Gantt (mirrors Compare runs).
     labeled = [("Original", original), ("Replanned", result)]
     st.markdown("**Makespan**")
-    _render_makespan_bars(labeled)
+    _render_makespan_bars(labeled, start=start)
     with st.expander("Aligned Gantt", expanded=False):
-        _render_multi_gantt(labeled)
+        _render_multi_gantt(labeled, meta=baseline.content.meta if baseline is not None else None)
 
 def _render_buffer_burn(session) -> None:
     """Buffer-consumption early-warning monitoring (Phase-5 Row 3, Results **Buffer burn** segment):
@@ -849,6 +1013,14 @@ def _render_buffer_burn(session) -> None:
     c2.metric("Latest projected finish", f"{latest:g} h")
     c3.metric("Slippage", f"{slip:+g} h", delta=f"{slip:+g} h", delta_color="inverse")
 
+    # Wall-clock reading of the two finish spans (both are hours-from-start offsets): the
+    # committed return-to-service date vs. the latest projection. Anchor from the session baseline.
+    _bl = session.get_baseline()
+    start = _bl.content.meta.start_date if _bl is not None else None
+    if start is not None:
+        st.caption(f"Plan-of-record finish **{_fmt_clock(m0, start)}** · latest projected finish "
+                   f"**{_fmt_clock(latest, start)}**")
+
     status = d["overall_status"]
     if status == "at_risk":
         st.error(f"⛔ At risk — projected finish has slipped {slip:+g} h vs the plan of record.")
@@ -868,21 +1040,42 @@ def _render_buffer_burn(session) -> None:
     if len(rows) >= 2:
         import plotly.graph_objects as go
         xs = [r["as_of_hour"] for r in rows]
+        fin = [r["makespan_hours"] for r in rows]
+        cpm = [r["cpm_lower_bound_hours"] for r in rows]
+        # Wall-clock companions (only with an anchor): both axes are hours-from-start, so as-of and
+        # projected-finish both read as dates. customdata carries the formatted instants into hover.
+        as_of_c = [_fmt_clock(x, start) for x in xs] if start is not None else [""] * len(xs)
+        fin_c = [_fmt_clock(y, start) for y in fin] if start is not None else [""] * len(fin)
+        cpm_c = [_fmt_clock(y, start) for y in cpm] if start is not None else [""] * len(cpm)
+        por_label = f"plan of record {m0:g} h" + (f" ({_fmt_clock(m0, start)})" if start is not None else "")
         fig = go.Figure()
         fig.add_hline(y=m0, line=dict(color="#7f8c8d", dash="dash"),
-                      annotation_text=f"plan of record {m0:g} h", annotation_position="top left")
+                      annotation_text=por_label, annotation_position="top left")
         fig.add_trace(go.Scatter(
-            x=xs, y=[r["makespan_hours"] for r in rows], mode="lines+markers",
+            x=xs, y=fin, mode="lines+markers",
             name="projected finish", line=dict(color="#e67e22", width=2),
-            hovertemplate="as-of %{x:g} h<br>projected finish %{y:g} h<extra></extra>"))
+            customdata=list(zip(as_of_c, fin_c)),
+            hovertemplate="as-of %{x:g} h (%{customdata[0]})<br>"
+                          "projected finish %{y:g} h (%{customdata[1]})<extra></extra>"))
         fig.add_trace(go.Scatter(
-            x=xs, y=[r["cpm_lower_bound_hours"] for r in rows], mode="lines+markers",
+            x=xs, y=cpm, mode="lines+markers",
             name="CPM lower bound", line=dict(color="#3498db", width=1.5, dash="dot"),
-            hovertemplate="as-of %{x:g} h<br>CPM lower bound %{y:g} h<extra></extra>"))
+            customdata=list(zip(as_of_c, cpm_c)),
+            hovertemplate="as-of %{x:g} h (%{customdata[0]})<br>"
+                          "CPM lower bound %{y:g} h (%{customdata[1]})<extra></extra>"))
         fig.update_layout(
             height=340, margin=dict(l=10, r=10, t=30, b=10),
             xaxis_title="as-of hour (outage progression)", yaxis_title="hours since project start",
             legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1))
+        # Calendar tick labels on both hours axes (tickmode="array"; the axes stay numeric hours).
+        if start is not None:
+            xt = _date_ticks(start, min(xs), max(xs))
+            if xt["vals"]:
+                fig.update_xaxes(tickmode="array", tickvals=xt["vals"], ticktext=xt["text"])
+            yv = fin + cpm + [m0]
+            yt = _date_ticks(start, min(yv), max(yv))
+            if yt["vals"]:
+                fig.update_yaxes(tickmode="array", tickvals=yt["vals"], ticktext=yt["text"])
         st.plotly_chart(fig, use_container_width=True)
 
     note = ("Buffer = margin vs the plan-of-record baseline finish (no authored deadline / CCPM project "
@@ -921,6 +1114,9 @@ def _render_run_augmentation(session, baseline, result, run_config, run_plan) ->
         st.info("This run has no resource-utilization data to guide augmentation.")
         return
 
+    # Wall-clock anchor (dual, never replace): the verified before/after delta, makespan bars, aligned
+    # Gantt and full-comparison table gain finish-date companions when start_date is set.
+    start = baseline.content.meta.start_date if baseline is not None else None
     by_skill = {c["skill_type"]: c for c in cands}
     pool = st.selectbox(
         "Resource pool", [c["skill_type"] for c in cands], key="prism_augment_pool",
@@ -973,7 +1169,7 @@ def _render_run_augmentation(session, baseline, result, run_config, run_plan) ->
         return
 
     st.markdown(f"**Verified delta — {done_pool} +{done_n} crew**")
-    delta_rows = _augmentation_delta(before, after)
+    delta_rows = _augmentation_delta(before, after, start=start)
     by_metric = {r["metric"]: r for r in delta_rows}
     m1, m2 = st.columns(2)
     for col, (metric, label) in zip(
@@ -994,9 +1190,9 @@ def _render_run_augmentation(session, baseline, result, run_config, run_plan) ->
     # --- charts: baseline-vs-augmented makespan bars + an aligned before/after Gantt ---
     labeled = [("baseline", before), (f"{done_pool} +{done_n}", after)]
     st.markdown("**Makespan**")
-    _render_makespan_bars(labeled)
+    _render_makespan_bars(labeled, start=start)
     with st.expander("Aligned Gantt", expanded=False):
-        _render_multi_gantt(labeled)
+        _render_multi_gantt(labeled, meta=baseline.content.meta if baseline is not None else None)
 
     with st.expander("Full comparison & provenance", expanded=False):
         scenario_labels = _scenario_hash_labels(session.list_scenarios())
@@ -1005,7 +1201,7 @@ def _render_run_augmentation(session, baseline, result, run_config, run_plan) ->
             r.run_id: services.current_freshness_detail(
                 r, baseline=baseline, scenario=scenario, run_config=run_config)[0]
             for r in (before, after)}
-        st.dataframe(_comparison_rows([before, after], scenario_labels, freshness_by_run),
+        st.dataframe(_comparison_rows([before, after], scenario_labels, freshness_by_run, start=start),
                      use_container_width=True, hide_index=True)
         for r in (before, after):
             st.markdown(f"Provenance — run `{r.run_id}`")
@@ -1036,6 +1232,10 @@ def _render_run_sweep(session, baseline, run_config, run_plan) -> None:
     if run_plan is None:
         st.info("Sweep is unavailable — the runner is not wired.")
         return
+
+    # Wall-clock anchor (dual, never replace): the leaderboard's makespan gains a finish-date companion
+    # column and the winner/base callouts a projected-finish date. start=None ⇒ hours only.
+    start = baseline.content.meta.start_date if baseline is not None else None
 
     axis = st.radio("Sweep axis", ["Priority rule", "SGS variant", "Seed", "Modes"],
                     horizontal=True, key="prism_sweep_axis")
@@ -1129,7 +1329,7 @@ def _render_run_sweep(session, baseline, run_config, run_plan) -> None:
             r, baseline=baseline, scenario=scenario, run_config=run_config)[0]
         for r in results}
     key = sweep["label_key"]
-    rows = _sweep_rows(results, sweep["label_by_run"], freshness_by_run, label_key=key)
+    rows = _sweep_rows(results, sweep["label_by_run"], freshness_by_run, label_key=key, start=start)
 
     ranked = [row for row in rows if row["makespan_hours"] is not None]
     if ranked:
@@ -1137,14 +1337,18 @@ def _render_run_sweep(session, baseline, run_config, run_plan) -> None:
         base = sweep["base_label"]
         noun = sweep["axis_label"]
         base_row = next((row for row in ranked if row[key] == base), None)
+        _win_clk = f" ({winner['makespan_finish']})" if (
+            start is not None and winner.get("makespan_finish")) else ""
         if base_row is not None and base_row is not winner:
+            _base_clk = f" ({base_row['makespan_finish']})" if (
+                start is not None and base_row.get("makespan_finish")) else ""
             st.success(
-                f"Shortest makespan: **{winner[key]}** at {winner['makespan_hours']:g} h "
+                f"Shortest makespan: **{winner[key]}** at {winner['makespan_hours']:g} h{_win_clk} "
                 f"— {base_row['makespan_hours'] - winner['makespan_hours']:g} h shorter than the current "
-                f"{noun} '{base}' ({base_row['makespan_hours']:g} h).")
+                f"{noun} '{base}' ({base_row['makespan_hours']:g} h{_base_clk}).")
         else:
             st.success(
-                f"Shortest makespan: **{winner[key]}** at {winner['makespan_hours']:g} h"
+                f"Shortest makespan: **{winner[key]}** at {winner['makespan_hours']:g} h{_win_clk}"
                 + (" (the current selection)." if base_row is winner else "."))
 
     st.dataframe(rows, use_container_width=True, hide_index=True)
@@ -1159,7 +1363,7 @@ def _render_run_sweep(session, baseline, run_config, run_plan) -> None:
     #     would be unreadable faceted; the aligned Gantt lives on Compare runs / Augment). ---
     labeled = [(sweep["label_by_run"].get(r.run_id, ""), r) for r in results]
     st.markdown("**Makespan**")
-    _render_makespan_bars(labeled)
+    _render_makespan_bars(labeled, start=start)
 
 def _render_results_page(session, baseline, result, run_config, run_plan=None) -> None:
     """Results page: the selected run's summary header (or a prompt to run), then a segmented
@@ -1213,7 +1417,7 @@ def _render_results_page(session, baseline, result, run_config, run_plan=None) -
     elif view == "Sweep":
         _render_run_sweep(session, baseline, run_config, run_plan)
     elif result is not None and result.status is RunResultStatus.COMPLETED:
-        _render_plots(result)
+        _render_plots(result, baseline.content.meta if baseline is not None else None)
     elif result is not None:
         st.info("The selected run did not complete — see the failure above.")
     else:

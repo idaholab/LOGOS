@@ -30,12 +30,17 @@ from prismGui.app.plan_of_record_model import (
     _adopt_step, _next_scenario_after_adopt, _por_is_empty, _por_next_asof_floor,
     _por_timeline_rows, _revert_last, _run_is_adoptable,
 )
+from prismGui.app.view_data import _fmt_clock
 
 
-def _window_inputs(key_prefix: str):
+def _window_inputs(key_prefix: str, start=None):
     """Shared 'initial hour' + optional 'final hour' inputs for a period-based what-if. Returns
     ``(from_hour, to_hour)`` where ``to_hour is None`` means an open-ended change (from the initial
-    hour onward); checking the box reveals a bounded ``[from, to)`` window."""
+    hour onward); checking the box reveals a bounded ``[from, to)`` window.
+
+    With a project ``start`` anchor, a live wall-clock caption echoes the picked from/until instants
+    below the inputs (it reflects the last committed values and refreshes on the next Streamlit
+    rerun). Absent ``start`` the widgets are unchanged."""
     c1, c2 = st.columns([1, 1])
     from_hour = c1.number_input("From hour", min_value=0.0, value=0.0, step=1.0,
                                 key=f"{key_prefix}_from")
@@ -46,13 +51,24 @@ def _window_inputs(key_prefix: str):
     if bounded:
         to_hour = st.number_input("Until hour", min_value=float(from_hour), value=float(from_hour) + 1.0,
                                   step=1.0, key=f"{key_prefix}_to")
+    if start is not None:
+        clock = (f"from {_fmt_clock(from_hour, start)}" if to_hour is None
+                 else f"{_fmt_clock(from_hour, start)} – {_fmt_clock(to_hour, start)}")
+        st.caption(f"↳ wall-clock: {clock}")
     return from_hour, to_hour
 
 
-def _window_label(from_hour, to_hour) -> str:
-    """Human window text: 'from hour X' (open-ended) or 'from hour X until Y' (bounded ``[from, to)``)."""
-    return (f"from hour {from_hour:g}" if to_hour is None
+def _window_label(from_hour, to_hour, start=None) -> str:
+    """Human window text: 'from hour X' (open-ended) or 'from hour X until Y' (bounded ``[from, to)``).
+    With a project ``start`` anchor a wall-clock companion is appended in parentheses (from/until are
+    datable instants); ``start=None`` reproduces the bare-hours string byte-for-byte."""
+    base = (f"from hour {from_hour:g}" if to_hour is None
             else f"from hour {from_hour:g} until {to_hour:g}")
+    if start is None:
+        return base
+    clock = (f"from {_fmt_clock(from_hour, start)}" if to_hour is None
+             else f"{_fmt_clock(from_hour, start)} – {_fmt_clock(to_hour, start)}")
+    return f"{base} ({clock})"
 
 
 def _location_period_caption(p) -> str:
@@ -127,6 +143,7 @@ def _render_duration_tab(session, baseline, scenario, raw_tree) -> Scenario:
 def _render_skills_tab(session, baseline, scenario, raw_tree) -> Scenario:
     """Skill-pool availability what-if tab (intent-tagged: a roster correction is redirected to
     the Plan editor, never authored here). A bounded ``[from, until)`` window is optional."""
+    start = baseline.content.meta.start_date
     intent = st.radio("This change is a…", _SCN_INTENTS, index=0, horizontal=True,
                       key="prism_scn_res_intent")
     pools = _resource_options(raw_tree)
@@ -142,7 +159,7 @@ def _render_skills_tab(session, baseline, scenario, raw_tree) -> Scenario:
             st.caption("Current availability: " + "; ".join(
                 f"[{p['start_date']} … {p['end_date']}) × {p['available_count']}"
                 for p in existing))
-        from_hour, to_hour = _window_inputs("prism_scn_res")
+        from_hour, to_hour = _window_inputs("prism_scn_res", start=start)
         new_count = st.number_input("New available count", min_value=0, value=0, step=1,
                                     key="prism_scn_res_count")
         if _is_whatif(intent):
@@ -152,7 +169,7 @@ def _render_skills_tab(session, baseline, scenario, raw_tree) -> Scenario:
                     _add_resource_change(scenario, baseline, chosen_r["skill_type"],
                                          from_hour, new_count, to_hour=to_hour),
                     success_msg=(f"Scenario: {chosen_r['skill_type']} → {int(new_count)} "
-                                 f"{_window_label(from_hour, to_hour)}."))
+                                 f"{_window_label(from_hour, to_hour, start=start)}."))
         else:
             st.info(
                 "A roster **correction** is a baseline change, not a what-if. Make it in the "
@@ -163,7 +180,7 @@ def _render_skills_tab(session, baseline, scenario, raw_tree) -> Scenario:
     for row in _scenario_resource_rows(scenario):
         c1, c2 = st.columns([4, 1])
         c1.caption(f"• {row['skill_type']} → {row['new_count']} "
-                   f"{_window_label(row['from_hour'], row['to_hour'])}")
+                   f"{_window_label(row['from_hour'], row['to_hour'], start=start)}")
         if c2.button("Remove", key=f"prism_scn_res_rm_{row['index']}"):
             scenario = _stage(
                 session, _remove_resource_change(scenario, baseline, row["index"]),
@@ -174,6 +191,7 @@ def _render_skills_tab(session, baseline, scenario, raw_tree) -> Scenario:
 def _render_equipment_tab(session, baseline, scenario, raw_tree) -> Scenario:
     """Equipment availability what-if tab (e.g. a crane out of service for a window). A bounded
     ``[from, until)`` window is optional; ``new quantity = 0`` == out of service."""
+    start = baseline.content.meta.start_date
     st.caption("A what-if change to equipment availability. To permanently correct equipment "
                "availability, edit the baseline on the **Plan** page instead.")
     equip = _equipment_options(raw_tree)
@@ -189,7 +207,7 @@ def _render_equipment_tab(session, baseline, scenario, raw_tree) -> Scenario:
             st.caption("Current availability: " + "; ".join(
                 f"[{p['start_date']} … {p['end_date']}) × {p['quantity_available']}"
                 for p in existing))
-        from_hour, to_hour = _window_inputs("prism_scn_eqp")
+        from_hour, to_hour = _window_inputs("prism_scn_eqp", start=start)
         new_qty = st.number_input("New quantity available", min_value=0, value=0, step=1,
                                   key="prism_scn_eqp_qty")
         if st.button("Add equipment what-if", key="prism_scn_eqp_add"):
@@ -198,12 +216,12 @@ def _render_equipment_tab(session, baseline, scenario, raw_tree) -> Scenario:
                 _add_equipment_change(scenario, baseline, chosen_e["equipment_id"],
                                       from_hour, new_qty, to_hour=to_hour),
                 success_msg=(f"Scenario: {chosen_e['equipment_id']} → {int(new_qty)} "
-                             f"{_window_label(from_hour, to_hour)}."))
+                             f"{_window_label(from_hour, to_hour, start=start)}."))
 
     for row in _scenario_equipment_rows(scenario):
         c1, c2 = st.columns([4, 1])
         c1.caption(f"• {row['equipment_id']} → {row['new_quantity']} "
-                   f"{_window_label(row['from_hour'], row['to_hour'])}")
+                   f"{_window_label(row['from_hour'], row['to_hour'], start=start)}")
         if c2.button("Remove", key=f"prism_scn_eqp_rm_{row['index']}"):
             scenario = _stage(
                 session, _remove_equipment_change(scenario, baseline, row["index"]),
@@ -214,6 +232,7 @@ def _render_equipment_tab(session, baseline, scenario, raw_tree) -> Scenario:
 def _render_locations_tab(session, baseline, scenario, raw_tree) -> Scenario:
     """Location concurrency-cap what-if tab. Sets max concurrent tasks (always) and, optionally,
     max concurrent workers; leaving the worker box unchecked keeps the baseline worker cap."""
+    start = baseline.content.meta.start_date
     st.caption("A what-if change to a location's concurrency caps. To permanently correct a "
                "location, edit the baseline on the **Plan** page instead.")
     locs = _location_options(raw_tree)
@@ -228,7 +247,7 @@ def _render_locations_tab(session, baseline, scenario, raw_tree) -> Scenario:
         if existing:
             st.caption("Current availability: " + "; ".join(
                 _location_period_caption(p) for p in existing))
-        from_hour, to_hour = _window_inputs("prism_scn_loc")
+        from_hour, to_hour = _window_inputs("prism_scn_loc", start=start)
         c1, c2 = st.columns([1, 1])
         new_tasks = c1.number_input("New max concurrent tasks", min_value=0, value=0, step=1,
                                     key="prism_scn_loc_tasks")
@@ -246,14 +265,14 @@ def _render_locations_tab(session, baseline, scenario, raw_tree) -> Scenario:
                                      new_max_concurrent_workers=new_workers),
                 success_msg=(f"Scenario: {chosen_l['location_id']} tasks → {int(new_tasks)}"
                              + ("" if new_workers is None else f", workers → {int(new_workers)}")
-                             + f" {_window_label(from_hour, to_hour)}."))
+                             + f" {_window_label(from_hour, to_hour, start=start)}."))
 
     for row in _scenario_location_rows(scenario):
         c1, c2 = st.columns([4, 1])
         wtxt = ("" if row["new_max_concurrent_workers"] is None
                 else f", workers → {row['new_max_concurrent_workers']}")
         c1.caption(f"• {row['location_id']} tasks → {row['new_max_concurrent_tasks']}{wtxt} "
-                   f"{_window_label(row['from_hour'], row['to_hour'])}")
+                   f"{_window_label(row['from_hour'], row['to_hour'], start=start)}")
         if c2.button("Remove", key=f"prism_scn_loc_rm_{row['index']}"):
             scenario = _stage(
                 session, _remove_location_change(scenario, baseline, row["index"]),
@@ -467,7 +486,7 @@ def _render_scenario_panel(session, baseline) -> None:
 
     # --- staged changes + Save / Discard / Clear -------------------------------
     st.divider()
-    lines = _scenario_change_lines(scenario)
+    lines = _scenario_change_lines(scenario, start=baseline.content.meta.start_date)
     dirty = scenario != stored                 # frozen-dataclass equality: draft vs committed
     if lines:
         st.markdown("**Staged changes** — " + ("_unsaved_" if dirty else "_saved_"))
@@ -526,6 +545,7 @@ def _render_checkpoint_controls(session, baseline) -> None:
     cur_id = session.get_current_scenario_id()
     draft = _current_draft(session, cur_id)
     saved = session.get_scenario().checkpoint_hour
+    start = baseline.content.meta.start_date
 
     # Rolling plan of record: a chained replan must reschedule at or after the last adopted
     # step's as-of hour (each step freezes the previous prefix before its own T), so floor the
@@ -535,15 +555,18 @@ def _render_checkpoint_controls(session, baseline) -> None:
 
     st.markdown("**Replan as-of hour (T)**")
     if floor is not None:
+        floor_date = f" ({_fmt_clock(floor, start)})" if start is not None else ""
         st.caption(f"📌 Rolling plan of record active — **{len(por.steps)} adopted step(s)**. This "
                    f"replan chains from the adopted schedule and must reschedule at or after "
-                   f"**h={floor:g}** (the last adopted as-of hour).")
+                   f"**h={floor:g}**{floor_date} (the last adopted as-of hour).")
     if saved is None:
         st.caption("No as-of hour saved yet — set one below and **Save** (panel footer) to enable "
                    "**Run replan**. Leaving it unset keeps this a plain from-hour-0 scenario.")
     else:
-        st.caption(f"Saved as-of hour: **{saved:g} h** — a replan freezes activities underway or "
-                   f"complete at T and reschedules the remainder under the saved supported deltas.")
+        saved_date = f" ({_fmt_clock(saved, start)})" if start is not None else ""
+        st.caption(f"Saved as-of hour: **{saved:g} h**{saved_date} — a replan freezes activities "
+                   f"underway or complete at T and reschedules the remainder under the saved "
+                   f"supported deltas.")
 
     min_value = float(floor) if floor is not None else 0.0
     default = float(draft.checkpoint_hour) if draft.checkpoint_hour is not None else min_value
@@ -554,6 +577,8 @@ def _render_checkpoint_controls(session, baseline) -> None:
         "As-of hour (T)", min_value=min_value, value=default, step=1.0, key="prism_replan_asof",
         help="Hours from outage start. Activities underway/complete at T are frozen; the rest are "
              "rescheduled applying the staged supported deltas.")
+    if start is not None:
+        c1.caption(f"↳ wall-clock: {_fmt_clock(hour, start)}")
     if c1.button("Set as-of hour", key="prism_replan_asof_set"):
         _draft_store()[cur_id] = _add_checkpoint_hour(draft, baseline, hour)
         st.rerun()
@@ -571,6 +596,7 @@ def _render_run_replan(session, baseline, run_replan) -> None:
     st.divider()
     st.markdown("**Run replan**")
     scenario = session.get_scenario()
+    start = baseline.content.meta.start_date
     ready = scenario.checkpoint_hour is not None
     if not ready:
         st.caption(
@@ -584,8 +610,10 @@ def _render_run_replan(session, baseline, run_replan) -> None:
             st.caption("Replan applies only the supported deltas — the following are ignored:")
             _render_issues(warnings, empty_msg="")
         else:
-            st.caption(f"Replan reschedules the remainder from hour {scenario.checkpoint_hour:g}, "
-                       f"applying the saved supported deltas.")
+            cp_date = (f" ({_fmt_clock(scenario.checkpoint_hour, start)})"
+                       if start is not None else "")
+            st.caption(f"Replan reschedules the remainder from hour "
+                       f"{scenario.checkpoint_hour:g}{cp_date}, applying the saved supported deltas.")
     if st.button("▶ Run replan", key="prism_run_replan", type="primary", disabled=not ready):
         if run_replan is None:      # not wired (headless) — nothing to run
             return
@@ -636,16 +664,22 @@ def _render_plan_of_record_panel(session, baseline) -> None:
         return
     st.caption("The next replan chains from the last adopted step (its rescheduled prefix is frozen "
                "before the new as-of hour). Revert drops the most recent adoption.")
+    start = baseline.content.meta.start_date
     results_by_id = {r.run_id: r for r in session.list_run_results()}
     for row in _por_timeline_rows(por, results_by_id):
         asof = row["as_of_hour"]
         asof_txt = "?" if asof is None else f"{asof:g}"
+        asof_date = (f" ({_fmt_clock(asof, start)})"
+                     if asof is not None and start is not None else "")
         ms = row["makespan_hours"]
         ms_txt = "—" if ms is None else f"{ms:g} h"
+        # makespan is a finish measured from hour 0 → a projected return-to-service date.
+        ms_date = (f" → finish {_fmt_clock(ms, start)}"
+                   if ms is not None and start is not None else "")
         slip = row["slip_from_prev_hours"]
         slip_txt = "" if slip is None else f" ({'+' if slip >= 0 else ''}{slip:g} h vs prior)"
-        st.caption(f"{row['index'] + 1}. as-of **h={asof_txt}** — run `{row['run_id']}`, "
-                   f"makespan {ms_txt}{slip_txt}")
+        st.caption(f"{row['index'] + 1}. as-of **h={asof_txt}**{asof_date} — run `{row['run_id']}`, "
+                   f"makespan {ms_txt}{ms_date}{slip_txt}")
     if st.button("↩ Revert last adoption", key="prism_por_revert"):
         session.set_plan_of_record(_revert_last(por))
         st.rerun()

@@ -104,6 +104,17 @@ def hours_to_iso(hours: Hours, start: datetime) -> str:
     return dt.strftime("%Y-%m-%dT%H:%M:%S")
 
 
+def hours_to_datetime(hours: Hours, start: datetime) -> datetime:
+    """Inverse of ``iso_to_hours`` that returns the tz-aware UTC ``datetime`` instant
+    itself, rather than the ISO string ``hours_to_iso`` builds from it. This is the
+    primitive behind human-facing wall-clock formatting in the GUI (the ``_fmt_clock`` /
+    date-tick / day-band builders): an hour-offset is a scheduling quantity, but an
+    outage manager reads instants as calendar date + clock. Kept separate from
+    ``hours_to_iso`` so the export / round-trip path is untouched."""
+    inst = start.timestamp() + hours * 3600.0
+    return datetime.fromtimestamp(inst, tz=timezone.utc)
+
+
 # =============================================================================
 # Small field helpers
 # =============================================================================

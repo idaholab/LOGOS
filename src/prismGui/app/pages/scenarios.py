@@ -62,35 +62,44 @@ def _render_scenario_manager(session, baseline, *, allow_edit: bool) -> None:
                 _select_schedule_next_run(None)   # detach to the baseline
 
 def _render_scenario_comparison(session) -> None:
-    """List the ACTUAL overlay differences between two scenarios — the deltas each one stages that
-    the other does not. Compares the INPUT overlays (what-ifs), NOT the run outputs (that is the
-    Results page's Compare runs). A delta that differs only in value (same target, different amount)
-    surfaces as two rows — present on one side each — the honest "what actually differs"."""
+    """List the ACTUAL overlay differences between two sides — each side is either a scenario or the
+    plain BASELINE (no overlay). Compares the INPUT overlays (what-ifs), NOT the run outputs (that is
+    the Results page's Compare runs). Diffing a scenario against the baseline lists exactly the deltas
+    that scenario stages over the plain plan; a delta that differs only in value (same target,
+    different amount) surfaces as two rows — present on one side each — the honest "what differs"."""
     scenarios = session.list_scenarios()
-    if len(scenarios) < 2:
-        st.caption("Add at least two scenarios to compare their overlays.")
+    if not scenarios:
+        st.caption("Add a scenario to compare its overlay against the baseline (or another scenario).")
         return
+    _BASELINE = "__baseline__"          # sentinel side = the plain plan (an empty overlay → None)
     names = {s.scenario_id: (s.name or s.scenario_id) for s in scenarios}
     by_id = {s.scenario_id: s for s in scenarios}
+    label = lambda sid: "Baseline (plain plan)" if sid == _BASELINE else names[sid]
+    resolve = lambda sid: None if sid == _BASELINE else by_id[sid]   # baseline → no overlay
 
+    # The baseline is always an available side, so a single scenario is enough to compare. Default A
+    # to the baseline: the common ask is "what does this scenario change vs. the plain plan?"
+    a_choices = [_BASELINE] + list(by_id)
     c1, c2 = st.columns(2)
-    a_id = c1.selectbox("Scenario A", list(by_id), format_func=lambda sid: names[sid],
-                        key="prism_scn_diff_a")
-    b_choices = [sid for sid in by_id if sid != a_id]
-    b_id = c2.selectbox("Scenario B", b_choices, format_func=lambda sid: names[sid],
-                        key="prism_scn_diff_b")
+    a_id = c1.selectbox("Side A", a_choices, format_func=label, key="prism_scn_diff_a")
+    b_choices = [sid for sid in a_choices if sid != a_id]   # never baseline-vs-baseline
+    b_id = c2.selectbox("Side B", b_choices, format_func=label, key="prism_scn_diff_b")
 
-    rows = _scenario_diff(by_id[a_id], by_id[b_id])
+    # Scenarios overlay the baseline, so the diff's datable instants (period from/until, release
+    # hour) are anchored at the baseline's project start; spans stay bare hours. None ⇒ bare hours.
+    baseline = session.get_baseline()
+    start = baseline.content.meta.start_date if baseline is not None else None
+    rows = _scenario_diff(resolve(a_id), resolve(b_id), start=start)
     if not rows:
-        st.info("Both scenarios are empty overlays (identical to the plain baseline).")
+        st.info("Both sides are empty overlays (identical to the plain baseline).")
         return
     diffs = [r for r in rows if not (r["in_a"] and r["in_b"])]
     if not diffs:
-        st.success(f"“{names[a_id]}” and “{names[b_id]}” stage identical overlays.")
+        st.success(f"“{label(a_id)}” and “{label(b_id)}” stage identical overlays.")
         return
-    # Distinct, prefixed column headers so two same-named scenarios never collide in the table.
-    col_a, col_b = f"A · {names[a_id]}", f"B · {names[b_id]}"
-    st.caption(f"{len(diffs)} difference(s). ✓ = staged in that scenario.")
+    # Distinct, prefixed column headers so two same-named sides never collide in the table.
+    col_a, col_b = f"A · {label(a_id)}", f"B · {label(b_id)}"
+    st.caption(f"{len(diffs)} difference(s). ✓ = staged on that side.")
     st.dataframe(
         [{"Family": r["family"], "Change": r["detail"],
           col_a: "✓" if r["in_a"] else "", col_b: "✓" if r["in_b"] else ""}

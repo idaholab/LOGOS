@@ -1,4 +1,6 @@
-"""Plan page: read-only data viewer + the structured editor forms."""
+"""Project page: read-only input viewer (activity table + resource-supply plot) + the
+structured editor forms. The page shows the plan INPUT/instance — never a computed schedule
+(that is output and lives on the Results page)."""
 from __future__ import annotations
 
 import json
@@ -10,7 +12,11 @@ from prismGui.domain.plan import PatchAction, PatchOp, ResourceType, apply_patch
 from prismGui.app.components import _render_issues
 from prismGui.app.edit_model import _HOLD_POINT_TYPES, _NO_VALUE, _add_availability_period_patch, _add_consumable_patch, _add_dependency_patch, _add_equipment_availability_patch, _add_equipment_patch, _add_location_availability_patch, _add_location_patch, _add_resource_pool_patch, _add_restock_patch, _add_system_patch, _add_system_state_patch, _add_task_alt_skill_patch, _add_task_consumable_patch, _add_task_equipment_patch, _add_task_mode_equipment_patch, _add_task_mode_patch, _add_task_mode_resource_patch, _add_task_patch, _add_task_resource_patch, _add_task_system_state_patch, _add_task_time_window_patch, _as_date, _as_float, _as_str, _availability_options, _availability_window_patch, _available_count_patch, _consumable_options, _consumable_total_patch, _dependency_options, _description_patch, _duration_patch, _equipment_availability_options, _equipment_options, _equipment_quantity_patch, _equipment_window_patch, _equipment_zone, _equipment_zone_clear_patch, _equipment_zone_patch, _iso_date_value, _location_availability_options, _location_capacity_patch, _location_options, _location_window_patch, _patch_rows, _remove_availability_period_patch, _remove_consumable_patch, _remove_dependency_patch, _remove_equipment_availability_patch, _remove_equipment_patch, _remove_location_availability_patch, _remove_location_patch, _remove_resource_pool_patch, _remove_restock_patch, _remove_system_patch, _remove_system_state_patch, _remove_task_alt_skill_patch, _remove_task_consumable_patch, _remove_task_equipment_patch, _remove_task_mode_equipment_patch, _remove_task_mode_patch, _remove_task_mode_resource_patch, _remove_task_patch, _remove_task_resource_patch, _remove_task_system_state_patch, _remove_task_time_window_patch, _resource_dose_budget, _resource_dose_budget_clear_patch, _resource_dose_budget_patch, _resource_options, _resource_type_patch, _restock_edit_patch, _restock_options, _system_options, _system_state_options, _task_consumable_reqs, _task_dose, _task_dose_clear_patch, _task_dose_patch, _task_equipment_reqs, _task_hold_point, _task_hold_point_clear_patch, _task_hold_point_set_patch, _task_ids, _task_location, _task_location_clear_patch, _task_location_patch, _task_mode_dose_clear_patch, _task_mode_dose_patch, _task_mode_duration_patch, _task_mode_mob_clear_patch, _task_mode_mob_patch, _task_modes, _task_options, _task_resource_crew_patch, _task_resource_reqs, _task_resource_skill_patch, _task_system_state_reqs, _task_time_window_edit_patch, _task_time_windows, _task_zones, _task_zones_clear_patch, _task_zones_patch
 from prismGui.app.scenario_model import _current_schedule_payload, _schedule_label
-from prismGui.app.view_data import _data_viewer_rows
+from prismGui.app.view_data import (
+    _consumable_supply_series, _data_viewer_rows, _resource_supply_series,
+    _fmt_clock, _date_ticks, _day_bands, _DAY_BAND_FILL, _NIGHT_BAND_FILL,
+)
+from prismGui.domain.serialization import parse_project_start
 
 
 def _render_data_viewer(session, baseline) -> None:
@@ -36,6 +42,86 @@ def _render_data_viewer(session, baseline) -> None:
         pick = st.selectbox("Activity", range(len(tasks)),
                             format_func=lambda k: labels[k], key="prism_dv_task")
         st.json(tasks[pick])
+    st.markdown("**Resource supply**")
+    _render_resource_supply(payload)
+
+# Supply-plot palette — cycled per series. NOT the Gantt/util colors, which encode float class
+# (a different meaning); these only need to be distinct per pool/consumable.
+_SUPPLY_COLORS = ("#3498db", "#e67e22", "#2ecc71", "#9b59b6", "#e74c3c",
+                  "#1abc9c", "#f39c12", "#34495e")
+
+def _render_resource_supply(payload) -> None:
+    """Temporal SUPPLY/AVAILABILITY plot of the plan INPUT — renewable-pool capacity as a step
+    profile and consumable cumulative supply as a step-up curve, on a shared "hours since project
+    start" axis. The two carry different units, so each gets its own stacked subplot; a category
+    with no data is omitted. NO usage/demand — that is output and appears under Plots on the Results
+    page after a run. Fed by the streamlit-free ``_resource_supply_series`` / ``_consumable_supply_series``
+    builders; Plotly is imported lazily (the Plots-tab discipline) so the module still imports
+    without Plotly installed."""
+    res_series = _resource_supply_series(payload)
+    cons_series = _consumable_supply_series(payload)
+    if not res_series and not cons_series:
+        st.caption("This plan defines no resource pools or consumables to chart.")
+        return
+
+    import plotly.graph_objects as go
+    from plotly.subplots import make_subplots
+
+    # Wall-clock overlay (dual, never replace): anchor the same way the supply builders do — the
+    # payload's own ``outage.start_date`` (date-only ⇒ hour 0 is midnight). ``None`` (missing/
+    # un-anchored) leaves the historical bare-hours axis untouched.
+    raw_start = (payload.get("outage") or {}).get("start_date")
+    start = parse_project_start(raw_start) if raw_start is not None else None
+
+    panels = []
+    if res_series:
+        panels.append(("Renewable — crew available", "crew", res_series, "counts", "skill_type"))
+    if cons_series:
+        panels.append(("Non-renewable — cumulative supply", "quantity", cons_series,
+                       "quantities", "item_id"))
+    fig = make_subplots(rows=len(panels), cols=1, shared_xaxes=True, vertical_spacing=0.14,
+                        subplot_titles=[title for title, *_ in panels])
+    for row, (_title, y_title, series, y_key, label_key) in enumerate(panels, start=1):
+        for idx, s in enumerate(series):
+            customdata = [_fmt_clock(h, start) for h in s["hours"]] if start is not None else None
+            hover = (f"<b>{s[label_key]}</b><br>%{{x:g}}h · %{{y:g}}"
+                     + ("<br>%{customdata}" if start is not None else "") + "<extra></extra>")
+            fig.add_trace(
+                go.Scatter(x=s["hours"], y=s[y_key], mode="lines", line_shape="hv",
+                           line_color=_SUPPLY_COLORS[idx % len(_SUPPLY_COLORS)],
+                           name=s[label_key], legendgroup=f"row{row}", showlegend=True,
+                           customdata=customdata, hovertemplate=hover),
+                row=row, col=1)
+        fig.update_yaxes(title_text=y_title, rangemode="tozero", row=row, col=1)
+
+    # Shared bottom axis: calendar date ticks + alternating calendar-day / night-shift bands, the
+    # same treatment the Results Plots axis carries. Numeric hours stay the scale (tickmode="array");
+    # only the tick text and background bands are calendar.
+    x_title = "hours since project start"
+    if start is not None:
+        all_hours = [h for _t, _y, series, _yk, _l in panels for s in series for h in s["hours"]]
+        min_h, max_h = min(all_hours, default=0.0), max(all_hours, default=0.0)
+        outage = payload.get("outage") or {}
+        whpd = float(outage.get("working_hours_per_day", 24))
+        shift_start = outage.get("shift_start_hour")
+        for b in _day_bands(start, min_h, max_h, whpd, shift_start):
+            fill = (_NIGHT_BAND_FILL if b["kind"] == "night"
+                    else _DAY_BAND_FILL[1] if b["kind"] == "day_odd" else _DAY_BAND_FILL[0])
+            if fill == "rgba(0,0,0,0.00)":
+                continue                                    # transparent even-day: skip the shape
+            fig.add_shape(type="rect", xref="x", yref="paper", x0=b["x0"], x1=b["x1"],
+                          y0=0, y1=1, fillcolor=fill, line_width=0, layer="below")
+        ticks = _date_ticks(start, min_h, max_h)
+        if ticks["vals"]:
+            fig.update_xaxes(tickmode="array", tickvals=ticks["vals"], ticktext=ticks["text"],
+                             row=len(panels), col=1)
+            x_title = "date (hover shows hours since project start)"
+    fig.update_xaxes(title_text=x_title, row=len(panels), col=1)
+    fig.update_layout(height=260 * len(panels) + 40, margin=dict(l=10, r=10, t=40, b=10),
+                      legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1))
+    st.plotly_chart(fig, use_container_width=True)
+    st.caption("Supply/availability only — task demand and inventory drawdown are output and "
+               "appear under **Plots** on the Results page after a run.")
 
 # -----------------------------------------------------------------------------
 # structured editor form wrappers (the only st.* sites for editing) + the
@@ -465,6 +551,22 @@ def _render_location_form(session, draft) -> None:
         _apply_ops(session, draft, [op], [],
                    success_msg=f"Staged new availability period for {chosen['location_id']}.")
 
+def _draft_start(draft):
+    """Project-start datetime of the DRAFT being edited — its OWN ``outage.start_date``. These
+    offsets belong to the plan under edit, so anchor on the draft, not the baseline (no edit path
+    mutates ``start_date`` today, so the two coincide — but this stays correct if that ever changes).
+    ``None`` when the draft is un-anchored OR its start_date is malformed — the draft is the one
+    UNVALIDATED surface (the raw JSON-Pointer editor can stage a non-date), so a bad value falls back
+    to bare hours rather than crashing the tab (mirrors ``_as_float``'s mid-draft tolerance)."""
+    outage = (draft.raw_working_tree or {}).get("outage")
+    raw_start = outage.get("start_date") if isinstance(outage, dict) else None
+    if raw_start is None:
+        return None
+    try:
+        return parse_project_start(raw_start)
+    except (TypeError, ValueError, AttributeError):
+        return None
+
 def _render_consumable_form(session, draft) -> None:
     """Consumables tab: add/remove whole consumable items, edit the required ``total_quantity``,
     and add/remove/edit restock deliveries (``{delivery_hour, quantity}`` — plain hours from outage
@@ -472,6 +574,7 @@ def _render_consumable_form(session, draft) -> None:
     ``description`` / ``total_quantity`` (> 0, else a SCHEMA_RANGE_ERROR block); ``restocks`` is
     optional and starts absent (first add creates the list). Removing a consumable a task references
     does NOT block — ``required_consumables`` is not referentially validated."""
+    start = _draft_start(draft)          # wall-clock companion for restock delivery hours (instants)
     st.markdown("**Add a consumable**")
     a1, a2, a3 = st.columns([1, 2, 1])
     add_id = a1.text_input("Item id", key="prism_cons_add_id", placeholder="N2-CYL")
@@ -509,7 +612,11 @@ def _render_consumable_form(session, draft) -> None:
     restocks = _restock_options(draft.raw_working_tree, chosen["index"])
     if restocks:
         st.markdown("**Restock delivery**")
-        r_labels = [f"hour {r['delivery_hour']} → qty {r['quantity']}" for r in restocks]
+        r_labels = [f"hour {r['delivery_hour']} → qty {r['quantity']}"
+                    + (f" ({_fmt_clock(_as_float(r['delivery_hour']), start)})"
+                       if start is not None else "")     # _as_float: a raw-edited non-numeric hour
+                    for r in restocks]                    # degrades, never crashes the label
+
         r_pick = st.selectbox("Restock", range(len(restocks)), format_func=lambda k: r_labels[k],
                               key="prism_cons_restock_pick")
         chosen_r = restocks[r_pick]
@@ -520,6 +627,8 @@ def _render_consumable_form(session, draft) -> None:
         edit_qty = e2.number_input("Quantity", min_value=0.0,
                                    value=_as_float(chosen_r["quantity"], 1.0), step=1.0,
                                    key="prism_cons_restock_qty")
+        if start is not None:
+            e1.caption(f"↳ wall-clock: {_fmt_clock(edit_hour, start)}")
         ecol, rcol = st.columns([1, 1])
         if ecol.button("Apply restock edit", key="prism_cons_restock_apply"):
             ops = _restock_edit_patch(chosen["index"], chosen_r["index"], edit_hour, edit_qty)
@@ -536,6 +645,8 @@ def _render_consumable_form(session, draft) -> None:
                                key="prism_cons_restock_add_hour")
     add_qty = n2.number_input("Quantity", min_value=0.0, value=1.0, step=1.0,
                               key="prism_cons_restock_add_qty")
+    if start is not None:
+        n1.caption(f"↳ wall-clock: {_fmt_clock(add_hour, start)}")
     if st.button("Add restock", key="prism_cons_restock_add"):
         op = _add_restock_patch(draft.raw_working_tree, chosen["index"], add_hour, add_qty)
         _apply_ops(session, draft, [op], [],
@@ -842,6 +953,7 @@ def _render_modes_scheduling_form(session, draft) -> None:
                           key="prism_ms_task_pick")
     task_index = tasks[t_pick]["index"]
     task_id = tasks[t_pick]["task_id"]
+    start = _draft_start(draft)          # wall-clock companion for time-window offsets (instants)
     _NONE = "— none —"
 
     # --- Hold point (the is_hold_point / hold_point_type pair, driven by ONE selectbox) ---
@@ -873,6 +985,9 @@ def _render_modes_scheduling_form(session, draft) -> None:
                                        key="prism_ms_tw_add_earliest")
     tw_add_latest = wa2.number_input("Latest finish (h)", min_value=0.0, value=0.0, step=1.0,
                                      key="prism_ms_tw_add_latest")
+    if start is not None:
+        st.caption(f"↳ wall-clock: {_fmt_clock(tw_add_earliest, start)} – "
+                   f"{_fmt_clock(tw_add_latest, start)}")
     if st.button("Add time window", key="prism_ms_tw_add"):
         op = _add_task_time_window_patch(draft.raw_working_tree, task_index,
                                          tw_add_earliest, tw_add_latest)
@@ -882,7 +997,11 @@ def _render_modes_scheduling_form(session, draft) -> None:
 
     windows = _task_time_windows(draft.raw_working_tree, task_index)
     if windows:
-        w_labels = [f"[{w['earliest']}, {w['latest']}] h" for w in windows]
+        w_labels = [f"[{w['earliest']}, {w['latest']}] h"
+                    + (f" ({_fmt_clock(_as_float(w['earliest']), start)} – "     # _as_float: a
+                       f"{_fmt_clock(_as_float(w['latest']), start)})"          # raw-edited non-
+                       if start is not None else "")                            # numeric offset
+                    for w in windows]                                           # degrades, no crash
         w_pick = st.selectbox("Time window", range(len(windows)),
                               format_func=lambda k: w_labels[k], key="prism_ms_tw_pick")
         chosen_w = windows[w_pick]
@@ -893,6 +1012,9 @@ def _render_modes_scheduling_form(session, draft) -> None:
         edit_latest = we2.number_input("Latest finish (h)", min_value=0.0,
                                        value=_as_float(chosen_w["latest"]), step=1.0,
                                        key="prism_ms_tw_latest")
+        if start is not None:
+            st.caption(f"↳ wall-clock: {_fmt_clock(edit_earliest, start)} – "
+                       f"{_fmt_clock(edit_latest, start)}")
         wecol, wrcol = st.columns(2)
         if wecol.button("Apply time-window edit", key="prism_ms_tw_apply"):
             ops = _task_time_window_edit_patch(task_index, chosen_w["index"],
@@ -1152,9 +1274,10 @@ def _render_editor(session, validator) -> None:
 # their own modules under app/.
 
 def _render_plan_page(session, baseline, validator) -> None:
-    """Plan page: the baseline plan itself. A light segmented switch chooses the read-only data
-    *Overview* or the full structural *Edit plan* editor (tasks, constraints, resources, …).
-    Editing here always targets the baseline; scenario what-ifs live on the Replan page."""
+    """Project page: the plan input/instance itself. A light segmented switch chooses the read-only
+    *Overview* (activity table + resource-supply plot) or the full structural *Edit plan* editor
+    (tasks, constraints, resources, …). Editing here always targets the baseline; scenario what-ifs
+    live on the Replan page."""
     view = st.segmented_control(
         "View", ["Overview", "Edit plan"], default="Overview", key="prism_plan_view")
     if view == "Edit plan":

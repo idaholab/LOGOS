@@ -12,6 +12,8 @@ from prismGui.domain.scenario import (
     DependencySuppression, EquipmentChange, LocationChange, ResourceChange, DurationOverride,
     Scenario, TaskSuppression,
 )
+from prismGui.app.view_data import _fmt_clock   # display-only wall-clock companion (no cycle:
+#                                                 view_data imports no app.* module)
 
 # Every delta-collection field on a Scenario. ``_scenario_is_empty`` is authoritative over ALL of
 # them (a scenario carrying only, say, an equipment change or an emergent task is NOT empty), so this
@@ -401,56 +403,71 @@ def _cleared_overlay(scenario: Scenario) -> Scenario:
 
 # --- human-readable delta formatting: the itemized change list (Replan draft) + the diff (Scenarios) ---
 
-def _window_text(from_hour, to_hour) -> str:
-    """A period-delta's window as text: open-ended 'from Xh' or bounded 'from Xh until Yh'."""
-    return (f"from {from_hour:g}h" if to_hour is None
+def _window_text(from_hour, to_hour, start=None) -> str:
+    """A period-delta's window as text: open-ended 'from Xh' or bounded 'from Xh until Yh'. With a
+    project ``start`` anchor a wall-clock companion is appended in parentheses (from/until are datable
+    instants); ``start=None`` reproduces the bare-hours string byte-for-byte."""
+    base = (f"from {from_hour:g}h" if to_hour is None
             else f"from {from_hour:g}h until {to_hour:g}h")
+    if start is None:
+        return base
+    clock = (f"from {_fmt_clock(from_hour, start)}" if to_hour is None
+             else f"{_fmt_clock(from_hour, start)} – {_fmt_clock(to_hour, start)}")
+    return f"{base} ({clock})"
 
 # (family_label, field_name, formatter) per delta family, in materialize apply order. One place both
-# the staged-changes list and the scenario diff read, so their wording never drifts.
+# the staged-changes list and the scenario diff read, so their wording never drifts. Each formatter
+# takes ``(delta, start)``; ``start`` (a project-start datetime, or None) dates the DATABLE instants —
+# period from/until (via ``_window_text``) and a hold-point release hour — while SPANS (duration, lag)
+# stay bare hours regardless. ``start=None`` reproduces the historical bare-hours wording.
 _SCENARIO_FAMILY_FORMATS = (
     ("duration", "duration_overrides",
-     lambda d: f"{d.task_id} → {d.duration_hours:g}h"),
+     lambda d, start: f"{d.task_id} → {d.duration_hours:g}h"),
     ("skill", "resource_changes",
-     lambda d: f"{d.skill_type} → {d.new_count} {_window_text(d.from_hour, d.to_hour)}"),
+     lambda d, start: f"{d.skill_type} → {d.new_count} {_window_text(d.from_hour, d.to_hour, start)}"),
     ("equipment", "equipment_changes",
-     lambda d: f"{d.equipment_id} → {d.new_quantity} {_window_text(d.from_hour, d.to_hour)}"),
+     lambda d, start: f"{d.equipment_id} → {d.new_quantity} {_window_text(d.from_hour, d.to_hour, start)}"),
     ("location", "location_changes",
-     lambda d: (f"{d.location_id} → {d.new_max_concurrent_tasks} tasks"
+     lambda d, start: (f"{d.location_id} → {d.new_max_concurrent_tasks} tasks"
                 + ("" if d.new_max_concurrent_workers is None
                    else f", {d.new_max_concurrent_workers} workers")
-                + f" {_window_text(d.from_hour, d.to_hour)}")),
+                + f" {_window_text(d.from_hour, d.to_hour, start)}")),
     ("hold-point release", "hold_point_release_overrides",
-     lambda d: f"{d.target_id} release @ {d.release_hour:g}h"),
+     lambda d, start: (f"{d.target_id} release @ {d.release_hour:g}h"
+                       + (f" ({_fmt_clock(d.release_hour, start)})" if start is not None else ""))),
     ("added task", "emergent_tasks",
-     lambda d: f"{d.task_id} ({d.duration:g}h)"),
+     lambda d, start: f"{d.task_id} ({d.duration:g}h)"),
     ("added dependency", "emergent_dependencies",
-     lambda d: f"{d.predecessor_id} → {d.successor_id} (lag {d.lag_hours:g}h)"),
+     lambda d, start: f"{d.predecessor_id} → {d.successor_id} (lag {d.lag_hours:g}h)"),
     ("removed task", "task_suppressions",
-     lambda d: d.task_id),
+     lambda d, start: d.task_id),
     ("removed dependency", "dependency_suppressions",
-     lambda d: f"{d.predecessor_id} → {d.successor_id}"),
+     lambda d, start: f"{d.predecessor_id} → {d.successor_id}"),
 )
 
-def _scenario_change_lines(scenario: Optional[Scenario]) -> list[tuple[str, str]]:
+def _scenario_change_lines(scenario: Optional[Scenario], start=None) -> list[tuple[str, str]]:
     """Every staged delta as ``(family_label, detail)`` pairs across all families, in apply order —
-    the itemized "what will be committed" list the Replan editor shows, and the base the diff reads."""
+    the itemized "what will be committed" list the Replan editor shows, and the base the diff reads.
+    A project ``start`` anchor dates the datable instants in each detail (``start=None`` ⇒ bare hours)."""
     if scenario is None:
         return []
     lines: list[tuple[str, str]] = []
     for label, field, fmt in _SCENARIO_FAMILY_FORMATS:
         for d in (getattr(scenario, field, None) or ()):
-            lines.append((label, fmt(d)))
+            lines.append((label, fmt(d, start)))
     return lines
 
-def _scenario_diff(a: Optional[Scenario], b: Optional[Scenario]) -> list[dict]:
+def _scenario_diff(a: Optional[Scenario], b: Optional[Scenario], start=None) -> list[dict]:
     """Row-per-delta comparison of two scenarios' overlays: the UNION of both scenarios' staged
     deltas, each row ``{family, detail, in_a, in_b}``. A delta in both (identical) has both flags
     True; one that differs (e.g. same task, different duration) surfaces as two rows — present on one
     side each — the honest "what actually differs". Ordered by family (apply order) then detail.
-    Pure — compares the INPUT overlays, NOT the output schedules (that is ``_comparison_rows``)."""
-    la = set(_scenario_change_lines(a))
-    lb = set(_scenario_change_lines(b))
+    Pure — compares the INPUT overlays, NOT the output schedules (that is ``_comparison_rows``).
+
+    A project ``start`` dates the datable instants in the detail strings; because both sides are
+    dated with the same anchor before the set-union/equality, identical deltas still coincide."""
+    la = set(_scenario_change_lines(a, start))
+    lb = set(_scenario_change_lines(b, start))
     order = {label: i for i, (label, _field, _fmt) in enumerate(_SCENARIO_FAMILY_FORMATS)}
     return [{"family": fam, "detail": detail, "in_a": (fam, detail) in la, "in_b": (fam, detail) in lb}
             for fam, detail in sorted(la | lb, key=lambda kd: (order.get(kd[0], 99), kd[1]))]
