@@ -164,6 +164,10 @@ class Pert:
         self.startActivity = None
         self.endActivity = None
 
+        # True when generateInfo(extended_metrics=False) skipped the extended
+        # priority metrics; priority_calculation() recomputes them before use.
+        self._extended_metrics_stale = False
+
         # If outage_data provided, build graph from tasks
         if outage_data and not graph:
             self._build_graph_from_outage_data()
@@ -577,7 +581,7 @@ class Pert:
                 }
 
 
-    def set_durations(self, new_durations: Dict[str, float]):
+    def set_durations(self, new_durations: Dict[str, float], extended_metrics: bool = True):
         """
         Update activity durations and recompute all CPM values (ES, EF, LS, LF,
         slack).
@@ -594,6 +598,11 @@ class Pert:
         ----------
         new_durations : dict
             Mapping of ``{task_id: duration_in_hours}``.
+        extended_metrics : bool, optional
+            Passed to :meth:`generateInfo` (default True).  False defers the
+            extended priority metrics until a named rule needs them, which
+            makes repeated calls (e.g. Monte Carlo samples) much cheaper on
+            large networks.
 
         Raises
         ------
@@ -625,7 +634,7 @@ class Pert:
         self._sync_infodict_durations()
 
         # Step 3: recompute ES, EF, LS, LF, slack for the whole network
-        self.generateInfo()
+        self.generateInfo(extended_metrics=extended_metrics)
 
         logger.debug(
             "set_durations: updated %d activities and recomputed CPM. "
@@ -687,7 +696,7 @@ class Pert:
         )
 
 
-    def generateInfo(self):
+    def generateInfo(self, extended_metrics: bool = True):
         """
         Calculate es, ef, ls, lf, and slack for all activities using
         topological order.
@@ -697,6 +706,16 @@ class Pert:
         - sources (in-degree 0) are seeded with ``es=0`` in the forward pass;
         - project duration is the maximum ``ef`` across all sink nodes;
         - the backward pass propagates ``lf=project_duration`` from every sink.
+
+        Parameters
+        ----------
+        extended_metrics : bool, optional
+            Compute the extended priority metrics
+            (:meth:`calculate_extended_priority_metrics`), default True.  They
+            are only read by named priority rules and cost O(V²/64), which
+            dominates repeated calls on large networks.  With False they are
+            marked stale and :meth:`priority_calculation` recomputes them on
+            first use, so a named rule never reads out-of-date values.
         """
         # Topology may have changed (edges only, same activity set), so drop
         # the precedence-closure cache; _ensure_reachability rebuilds it lazily.
@@ -809,7 +828,11 @@ class Pert:
         self.calculate_greatest_resource_demand()
         self.calculate_resource_requirement()
         self.calculate_gp_rules()
-        self.calculate_extended_priority_metrics(topo=topo)
+        if extended_metrics:
+            self.calculate_extended_priority_metrics(topo=topo)
+            self._extended_metrics_stale = False
+        else:
+            self._extended_metrics_stale = True
 
         # 10) WBS aggregate float roll-up
         self._compute_wbs_slack()
@@ -2602,6 +2625,7 @@ class Pert:
         self.calculate_resource_requirement()
         self.calculate_gp_rules()
         self.calculate_extended_priority_metrics(topo=topo)
+        self._extended_metrics_stale = False
 
         # ── 9) WBS aggregate float roll-up ───────────────────────────────
         self._compute_wbs_slack()
@@ -3117,6 +3141,8 @@ class Pert:
         clone._max_time_factor      = self._max_time_factor
         clone._list_priority_names  = self._list_priority_names
         clone.priorities = copy.copy(self.priorities) if self.priorities else None
+        # infoDict was copied as-is, so carry its extended-metrics staleness too
+        clone._extended_metrics_stale = getattr(self, '_extended_metrics_stale', False)
 
         # Lag dict: re-map keys to point to copied Activity instances.
         # The topology deep-copy preserved Activity identity within the clone,
@@ -6790,6 +6816,11 @@ class Pert:
         """
         spec = get_rule(priority_rule)
         rule = spec.key
+        if getattr(self, '_extended_metrics_stale', False):
+            # generateInfo(extended_metrics=False) deferred these; every named
+            # rule is evaluated here, so this is the one place to catch up.
+            self.calculate_extended_priority_metrics()
+            self._extended_metrics_stale = False
         if spec.kind == 'static':
             # Direction and metric come from the registry (priority_rules.py).
             # Ties are broken by mehh_8000_b; with reverse=True the tie-breaker
