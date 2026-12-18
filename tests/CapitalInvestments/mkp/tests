@@ -3,7 +3,13 @@
   [./logos_mkp]
     type  = 'LogosRun'
     input = 'test_mkp.xml'
-    UnorderedCsv = 'test_mkp.csv'
+    # This problem has multiple equally-optimal item-to-knapsack assignments
+    # (e.g. items 1&6 vs 4&5 are interchangeable between knapsacks while
+    # keeping the same total NPV), so which one CBC returns is solver/platform
+    # dependent. Only the objective (MaxNPV) is checked; decision variables
+    # (investment columns) are excluded via ignored_columns.
+    csv = 'test_mkp.csv'
+    ignored_columns = '1 2 3 4 5 6 7 8 9 10'
     skip_if_OS = windows
   [../]
 

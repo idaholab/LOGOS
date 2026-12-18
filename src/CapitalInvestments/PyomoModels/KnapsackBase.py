@@ -468,5 +468,9 @@ class KnapsackBase(PySPBase):
     """
     super().writeOutput(filename)
     df = pd.DataFrame(self.output)
-    df = df.sort_values(by=["MaxNPV"])
+    # Use a stable sort: rows frequently tie on MaxNPV (e.g. multiple scenarios
+    # with the same objective), and the default quicksort can reorder ties
+    # differently across platforms/library versions, causing spurious gold-file
+    # diffs (e.g. ScenarioName/ProbabilityWeight rows swapped).
+    df = df.sort_values(by=["MaxNPV"], kind="stable")
     df.to_csv(filename, index=False)
