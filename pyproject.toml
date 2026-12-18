@@ -30,6 +30,10 @@ docs = [
     "sphinx-rtd-theme",
     "sphinxcontrib-bibtex",
 ]
+gui = [
+    # PRISM GUI (src/prismGui): streamlit run src/prismGui/app/main.py
+    "streamlit",
+]
 test = [
     "hypothesis",
     "pytest",
