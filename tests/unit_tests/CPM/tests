@@ -90,6 +90,10 @@
     type  = 'RavenPython'
     input = 'run_cpm_pytests.py test_mobilization_lead.py'
   [../]
+  [./cpm_monte_carlo]
+    type  = 'RavenPython'
+    input = 'run_cpm_pytests.py test_monte_carlo.py'
+  [../]
   [./cpm_multimode]
     type  = 'RavenPython'
     input = 'run_cpm_pytests.py test_multimode.py'
