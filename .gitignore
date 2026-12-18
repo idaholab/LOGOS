@@ -48,3 +48,6 @@ tests/mckp/
 tests/mkp/.ravenStatus
 tests/mkp/Print_DS.xml
 tests/skp/
+
+# PRISM GUI design notes: kept locally, not in the repository
+src/prismGui/dev_docs/
