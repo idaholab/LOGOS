@@ -80,7 +80,7 @@ def _render_plots(result, meta=None) -> None:
         # actually present, in severity order, as zero-data marker traces so they add no geometry).
         for fc, label in (("critical", "Critical — on constrained chain"),
                           ("zero_float", "Zero float"), ("positive_float", "Positive float"),
-                          ("", "Unclassified")):
+                          ("", "No float class")):
             if any((r["float_class"] or "") == fc for r in g_rows):
                 fig.add_trace(
                     go.Scatter(x=[None], y=[None], mode="markers", name=label,

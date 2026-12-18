@@ -3358,7 +3358,7 @@ class TestReplanDiff:
 
     def test_emergent_task_is_replan_only(self):
         """A task present ONLY in the replan (new work introduced at T) counts in ``n_emergent`` with
-        ``orig_* is None`` and no delta; it is still classified frozen/rescheduled by its new start."""
+        ``orig_* is None`` and no delta; it is still labeled frozen/rescheduled by its new start."""
         original = self._sched([self._act("KEEP", 0.0, 5.0)])
         replan = self._sched([self._act("KEEP", 0.0, 5.0), self._act("NEW", 45.0, 55.0)])
         d = app_main._replan_diff(original, replan, 40.0)
