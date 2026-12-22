@@ -7,6 +7,7 @@ equipment, and locations throughout a nuclear outage.
 
 import copy
 import json
+from bisect import bisect_left, bisect_right
 from datetime import datetime, timedelta
 from typing import List, Dict, Optional, Tuple
 
@@ -487,6 +488,31 @@ def load_outage_data(filepath: str) -> OutageData:
     return OutageData.from_json_file(filepath)
 
 
+def _cell_minimums(periods, key: str, grid: List[datetime], skip_none: bool = False) -> List:
+    """Minimum of ``period[key]`` over the periods overlapping each grid cell.
+
+    Cell ``i`` is the half-open interval ``[grid[i], grid[i + 1])`` (``grid``
+    sorted and strictly increasing), so there are ``len(grid) - 1`` cells.
+    Same rule as the ``*_in_range`` methods: a period overlaps a cell when
+    ``start < cell_end and cell_start < end``.  A cell no period overlaps is
+    ``None``; with ``skip_none`` periods whose value is ``None`` are ignored.
+    One pass over the periods with binary search, instead of one call per cell.
+    """
+    n_cells = max(len(grid) - 1, 0)
+    out: List = [None] * n_cells
+    for period in periods:
+        value = period.get(key) if skip_none else period[key]
+        if value is None:
+            continue
+        lo = max(bisect_right(grid, period['start_date']) - 1, 0)   # grid[i+1] > start
+        hi = min(bisect_left(grid, period['end_date']), n_cells)    # grid[i] < end
+        for i in range(lo, hi):
+            current = out[i]
+            if current is None or value < current:
+                out[i] = value
+    return out
+
+
 class DoseBudgetTracker:
     """
     Pool-level consumable dose budget tracker for a single skill group.
@@ -693,6 +719,32 @@ class ResourceAvailability:
                 min_availability = min(min_availability, period['available_count'])
         return min_availability if min_availability != float('inf') else 0
 
+    def availability_upper_bound(self, start: datetime) -> int:
+        """Largest value ``get_availability_in_range(start, end)`` can take for any ``end > start``.
+
+        That is the count of the period containing ``start`` or, when ``start``
+        falls in a gap, of the next period (the range rule ignores gaps); 0 when
+        no period is left.
+        """
+        nxt = None
+        for period in self.periods:
+            ps, pe = period['start_date'], period['end_date']
+            if ps <= start < pe:
+                return period['available_count']
+            if ps > start and (nxt is None or ps < nxt['start_date']):
+                nxt = period
+        return nxt['available_count'] if nxt is not None else 0
+
+    def availability_on_grid(self, grid: List[datetime]) -> List[int]:
+        """Availability for each point of a sorted, strictly increasing grid.
+
+        Point ``i`` (all but the last) gets ``get_availability_in_range(grid[i],
+        grid[i + 1])``; the last point gets ``get_availability_at(grid[-1])``.
+        Equal to calling those per point, in one pass.
+        """
+        cells = _cell_minimums(self.periods, 'available_count', grid)
+        return [0 if v is None else v for v in cells] + [self.get_availability_at(grid[-1])]
+
     def get_max_availability(self) -> int:
         """
         Get maximum availability across all periods.
@@ -894,6 +946,11 @@ class EquipmentAvailability:
                 min_availability = min(min_availability, period['quantity_available'])
         return min_availability if min_availability != float('inf') else 0
 
+    def availability_on_grid(self, grid: List[datetime]) -> List[int]:
+        """Availability for each grid point; see ResourceAvailability.availability_on_grid."""
+        cells = _cell_minimums(self.periods, 'quantity_available', grid)
+        return [0 if v is None else v for v in cells] + [self.get_availability_at(grid[-1])]
+
 
     def get_max_availability(self) -> int:
         """Get maximum availability across all periods."""
@@ -1085,6 +1142,18 @@ class LocationAvailability:
             'max_workers': (min_workers if (min_workers != float('inf') and seen_workers_limit) else None)
         }
 
+    def capacity_on_grid(self, grid: List[datetime]) -> Tuple[List[int], List[Optional[int]]]:
+        """``(max_tasks, max_workers)`` lists for each grid point.
+
+        Equal to ``get_capacity_in_range`` per cell and ``get_capacity_at`` for
+        the last point (``max_workers`` is ``None`` where no limit applies).
+        """
+        tasks = _cell_minimums(self.periods, 'max_concurrent_tasks', grid)
+        workers = _cell_minimums(self.periods, 'max_concurrent_workers', grid, skip_none=True)
+        last = self.get_capacity_at(grid[-1])
+        return ([0 if v is None else v for v in tasks] + [last['max_tasks']],
+                workers + [last['max_workers']])
+
 
     def is_accessible_at(self, timestamp: datetime) -> bool:
         """
@@ -1228,6 +1297,18 @@ class ResourcePool:
         if skill_type not in self.resources:
             return 0
         return self.resources[skill_type].get_availability_in_range(start, end)
+
+    def availability_upper_bound(self, skill_type: str, start: datetime) -> int:
+        """Upper bound of the range availability from ``start`` (see ResourceAvailability)."""
+        if skill_type not in self.resources:
+            return 0
+        return self.resources[skill_type].availability_upper_bound(start)
+
+    def availability_on_grid(self, skill_type: str, grid: List[datetime]) -> List[int]:
+        """Per-point availability on a sorted grid (see ResourceAvailability)."""
+        if skill_type not in self.resources:
+            return [0] * len(grid)
+        return self.resources[skill_type].availability_on_grid(grid)
 
     def get_all_skills(self) -> List[str]:
         """Return a list of all skill types in the pool."""
@@ -1406,6 +1487,12 @@ class EquipmentPool:
         if equipment_id not in self.equipment:
             return 0
         return self.equipment[equipment_id].get_availability_in_range(start, end)
+
+    def availability_on_grid(self, equipment_id: str, grid: List[datetime]) -> List[int]:
+        """Per-point availability on a sorted grid (see EquipmentAvailability)."""
+        if equipment_id not in self.equipment:
+            return [0] * len(grid)
+        return self.equipment[equipment_id].availability_on_grid(grid)
 
     def get_all_equipment_ids(self) -> List[str]:
         """Return a list of all equipment IDs in the pool."""
@@ -1592,6 +1679,12 @@ class LocationPool:
         if location_id not in self.locations:
             return {'max_tasks': 0, 'max_workers': None}
         return self.locations[location_id].get_capacity_in_range(start, end)
+
+    def capacity_on_grid(self, location_id: str, grid: List[datetime]):
+        """Per-point ``(max_tasks, max_workers)`` lists on a sorted grid."""
+        if location_id not in self.locations:
+            return [0] * len(grid), [None] * (len(grid) - 1) + [0]
+        return self.locations[location_id].capacity_on_grid(grid)
 
     def is_accessible_at(self, location_id: str, timestamp: datetime) -> bool:
         """

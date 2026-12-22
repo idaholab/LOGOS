@@ -164,6 +164,10 @@
     type  = 'RavenPython'
     input = 'run_cpm_pytests.py test_shift_calendar.py'
   [../]
+  [./cpm_snapshot_speedups]
+    type  = 'RavenPython'
+    input = 'run_cpm_pytests.py test_snapshot_speedups.py'
+  [../]
   [./cpm_substitution]
     type  = 'RavenPython'
     input = 'run_cpm_pytests.py test_substitution.py'
