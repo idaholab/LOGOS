@@ -21,6 +21,7 @@ from CPM.dackar_adapter import (
     ENGINE_NAME,
     METHOD,
     LogosScheduleAdapter,
+    _plan_order_priorities,
 )
 from CPM.outage_data import OutageData
 from CPM.pert import Pert
@@ -285,6 +286,119 @@ class TestAssessInsertion:
     def test_malformed_requests_raise(self, adapter, over, err, match):
         with pytest.raises(err, match=match):
             adapter.assess_insertion(_request(**over))
+
+
+# ---------------------------------------------------------------------------
+# Plan of record: the baseline sequence is kept when a job is inserted
+# ---------------------------------------------------------------------------
+
+def _no_samples(**task):
+    return _request(emergent_task={"duration_distribution": None, **task})
+
+
+class TestPlanOfRecordOrder:
+
+    def test_priorities_follow_baseline_starts(self):
+        prio = _plan_order_priorities({"A": 0.0, "B": 5.0, "C": 5.0, "D": None},
+                                      {"B": 0.2, "C": 0.9}, {"X": 5.0})
+        order = sorted(prio, key=prio.get, reverse=True)
+        # Same start: the rule's priority breaks the tie, the joined job comes
+        # after the planned work starting at its ready hour, never-started last.
+        assert order == ["A", "C", "B", "X", "D"]
+        assert len(set(prio.values())) == len(prio)
+        assert all(0.0 < v <= 1.0 for v in prio.values())
+
+    def test_response_records_the_order(self, adapter):
+        assert adapter.assess_insertion(_no_samples())["priority_order"] == "plan_of_record"
+        per_sample = LogosScheduleAdapter({"RF-22": NPP_OUTAGE}, priority_policy="per_sample")
+        assert per_sample.assess_insertion(_no_samples())["priority_order"] == "reranked"
+
+    @pytest.mark.parametrize("after,before", [("T42", "END"), ("T36", "T38"), ("T01", "T02"),
+                                              ("T09", "T10"), ("T30", "T11")])
+    def test_a_job_that_takes_nothing_leaves_the_plan(self, adapter, after, before):
+        resp = adapter.assess_insertion(_request(
+            emergent_task={"duration_distribution": None, "planned_duration_hours": 0.0,
+                           "required_resources": []},
+            insertion={"after_task_id": after, "before_task_id": before}))
+        assert resp["planned_finish_hours"] == pytest.approx(resp["baseline_finish_hours"])
+
+    def test_inserted_job_cannot_reshuffle_the_plan(self, adapter):
+        # Regression: re-ranking every task after inserting this job (22.5 h,
+        # 2 mechanics, after T42) let it reshuffle the default rule's tied
+        # priorities, and the "impact" came out 81 h *earlier* than the plan.
+        resp = adapter.assess_insertion(_request(
+            emergent_task={"duration_distribution": None, "planned_duration_hours": 22.5},
+            insertion={"after_task_id": "T42", "before_task_id": "END"}))
+        assert resp["planned_finish_hours"] >= resp["baseline_finish_hours"]
+        assert not any("finishes" in n and "earlier" in n for n in resp["notes"])
+
+    def test_no_insertion_point_gives_a_negative_delay(self, adapter):
+        plan = adapter.build(adapter.load("RF-22"))
+        for act in plan.forwardDict:
+            if act.name in ("START", "END"):
+                continue
+            before = plan.forwardDict[act][0].name
+            resp = adapter.assess_insertion(_request(
+                emergent_task={"duration_distribution": None, "planned_duration_hours": 12.0},
+                insertion={"after_task_id": act.name, "before_task_id": before}))
+            assert resp["planned_finish_hours"] >= resp["baseline_finish_hours"] - 1e-9, act.name
+
+    def test_a_lagged_link_keeps_its_lag(self, adapter):
+        # T09 -> T10 carries a 6 h lag: a 1 h job on that link must not let
+        # T10 start before the lag has run (it used to finish 5 h early).
+        resp = adapter.assess_insertion(_request(
+            emergent_task={"duration_distribution": None, "planned_duration_hours": 1.0,
+                           "required_resources": []},
+            insertion={"after_task_id": "T09", "before_task_id": "T10"}))
+        assert resp["planned_finish_hours"] == pytest.approx(resp["baseline_finish_hours"])
+
+    def test_an_earlier_finish_is_flagged(self, adapter, monkeypatch):
+        real = Pert.calculateScheduleWithResources
+        calls = []
+
+        def schedule(self, *a, **k):
+            res = real(self, *a, **k)
+            calls.append(1)
+            if len(calls) == 2:  # the plan with the job: pretend it finishes earlier
+                res = {**res, "scheduled_duration": res["scheduled_duration"] - 7.0}
+            return res
+
+        monkeypatch.setattr(Pert, "calculateScheduleWithResources", schedule)
+        resp = adapter.assess_insertion(_request(
+            emergent_task={"duration_distribution": None, "planned_duration_hours": 2.0,
+                           "required_resources": []},
+            insertion={"after_task_id": "T36", "before_task_id": "T38"}))
+        assert resp["planned_finish_hours"] == pytest.approx(resp["baseline_finish_hours"] - 7.0)
+        assert any("earlier than the baseline" in n for n in resp["notes"])
+
+
+class TestInsertTask:
+
+    @staticmethod
+    def _edge(pert, a, b):
+        acts = pert.task_to_activity
+        return acts[b] in pert.forwardDict[acts[a]], acts[a] in pert.backwardDict[acts[b]]
+
+    def test_plain_link_is_bypassed(self, adapter):
+        pert = adapter.build(adapter.load("RF-22"))
+        pert.insert_task({"task_id": "NEW", "duration": 2.0, "successors": ["T38"]},
+                         after_task_id="T36", before_task_id="T38")
+        assert self._edge(pert, "T36", "T38") == (False, False)
+        assert self._edge(pert, "T36", "NEW") == (True, True)
+        assert self._edge(pert, "NEW", "T38") == (True, True)
+
+    def test_lagged_link_is_kept(self, adapter):
+        pert = adapter.build(adapter.load("RF-22"))
+        acts = pert.task_to_activity
+        assert pert.lag_dict[(acts["T09"], acts["T10"])] == pytest.approx(6.0)
+        es_before = pert.infoDict[acts["T10"]]["es"]
+        pert.insert_task({"task_id": "NEW", "duration": 1.0, "successors": ["T10"]},
+                         after_task_id="T09", before_task_id="T10")
+        assert self._edge(pert, "T09", "T10") == (True, True)
+        assert pert.nxgraph is None or pert.nxgraph.has_edge(acts["T09"], acts["T10"])
+        pert.resetInfo()
+        pert.generateInfo()
+        assert pert.infoDict[acts["T10"]]["es"] == pytest.approx(es_before)
 
 
 # ---------------------------------------------------------------------------

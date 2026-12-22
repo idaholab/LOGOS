@@ -70,7 +70,7 @@ import os
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple, Union
 
-from .monte_carlo import distribution_from_dict, run_monte_carlo
+from .monte_carlo import _baseline_priorities, distribution_from_dict, run_monte_carlo
 from .outage_data import OutageData
 from .pert import Pert
 from .validate_outage_data import OutageDataValidator
@@ -131,6 +131,39 @@ def _fingerprint(source: PlanSource) -> Optional[tuple]:
         return ('dict', hashlib.sha256(blob).hexdigest())
     st = os.stat(source)
     return ('path', os.path.realpath(source), st.st_mtime_ns, st.st_size)
+
+
+def _start_hours(pert) -> Dict[str, Optional[float]]:
+    """``{task_id: start hour}`` of a scheduled plan (``None`` if never started)."""
+    t0 = pert.startTime
+    out: Dict[str, Optional[float]] = {}
+    for name, act in pert.task_to_activity.items():
+        start = getattr(act, 'startTime', None)
+        out[name] = None if start is None or t0 is None else (start - t0).total_seconds() / 3600.0
+    return out
+
+
+def _plan_order_priorities(starts: Mapping[str, Optional[float]],
+                           tie_break: Optional[Mapping[str, float]],
+                           joined: Mapping[str, float]) -> Dict[str, float]:
+    """
+    Priorities that dispatch a plan in its baseline start order.
+
+    Planned activities are ranked by baseline start (ties: the rule's own
+    priority, then id); each ``joined`` task enters at its ready hour, after
+    the planned work that starts at the same hour.  Returns ``{task_id: value}``
+    with higher values first, all distinct, in ``(0, 1]``.
+    """
+    tie_break = tie_break or {}
+    keys = []
+    for name, start in starts.items():
+        keys.append((math.inf if start is None else start, 0,
+                     -float(tie_break.get(name, 0.0)), name))
+    for name, hour in joined.items():
+        keys.append((hour, 1, 0.0, name))
+    keys.sort()
+    n = len(keys)
+    return {key[3]: 1.0 - rank / n for rank, key in enumerate(keys)}
 
 
 class LogosScheduleAdapter:
@@ -312,8 +345,20 @@ class LogosScheduleAdapter:
 
         baseline = plan.clone_for_analysis()
         rule = self.priority_rule
+        # Under the baseline policy the plan of record keeps its sequence: the
+        # existing activities are dispatched in the order they start in the
+        # baseline schedule, and the job (and its lead time) joins that order
+        # when it becomes ready.  Re-ranking with the rule instead lets the job
+        # change which planned task wins a crew, and with a tie-heavy rule that
+        # can flip the whole plan to a different schedule: the "impact" then
+        # mixes the job's effect with a different plan and can even come out
+        # negative.
+        fix_order = self.priority_policy == 'baseline'
+        if fix_order:
+            baseline.priorities = _baseline_priorities(baseline, rule)
         baseline_finish = float(
             baseline.calculateScheduleWithResources(self.sgs, priority_rule=rule)['scheduled_duration'])
+        plan_starts = _start_hours(baseline) if fix_order else None
 
         modified = plan.clone_for_analysis()
         job_after = after_id
@@ -335,6 +380,18 @@ class LogosScheduleAdapter:
         modified.insert_task(job, after_task_id=job_after, before_task_id=before_id)
         modified.resetInfo()
         modified.generateInfo()
+        if fix_order:
+            ready = 0.0
+            if after_id is not None:
+                after_start = plan_starts.get(after_id)
+                ready = (math.inf if after_start is None
+                         else after_start + float(plan.task_to_activity[after_id].duration))
+            joined = {}
+            if lead > 0:
+                joined[f"{task_id}::LEAD"] = ready
+            joined[task_id] = ready + lead
+            modified.priorities = _plan_order_priorities(
+                plan_starts, baseline.priorities, joined)
 
         dist = task.get('duration_distribution')
         if dist:
@@ -376,6 +433,15 @@ class LogosScheduleAdapter:
             notes.append("No duration distribution given: the job keeps its planned "
                          "duration and no samples were drawn.")
 
+        if planned_finish < baseline_finish - 1e-6:
+            # Greedy dispatch is not monotone: the job can hold back a planned
+            # task and so free a crew for work that matters more.
+            notes.append(
+                f"With the job inserted the plan finishes {baseline_finish - planned_finish:g} h "
+                "earlier than the baseline: holding back planned work let the scheduler find a "
+                "better sequence, so the baseline sequence itself can likely be improved. "
+                "Treat the impact as about zero.")
+
         return {
             'engine': ENGINE_NAME,
             'method': METHOD,
@@ -389,6 +455,7 @@ class LogosScheduleAdapter:
             'sgs': self.sgs,
             'priority_rule': rule,
             'priority_policy': self.priority_policy,
+            'priority_order': 'plan_of_record' if fix_order else 'reranked',
             'notes': notes,
         }
 

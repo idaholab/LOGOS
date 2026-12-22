@@ -1863,6 +1863,9 @@ class Pert:
             an Activity object, so callers do not need to construct Activity.
           - Removes the direct edge after_task → before_task when it exists,
             preserving finish-to-start ordering (A → NEW → B, not A → B too).
+            An edge that carries a lag (``lag_dict``) is kept instead: A → B
+            with its lag is a constraint A → NEW → B does not imply, and
+            dropping it would let B start earlier than the plan allows.
           - Updates task_to_activity and nxgraph consistently.
           - Does NOT call resetInfo() / generateInfo() — the caller decides
             when to recompute CPM state (allows batching multiple insertions).
@@ -1908,11 +1911,15 @@ class Pert:
         self.forwardDict[new_activity] = [before_act] if before_act else []
         self.backwardDict[new_activity] = [after_act] if after_act else []
 
+        # A lagged after_act → before_act edge stays (see docstring).
+        bypass = (after_act is not None and before_act is not None
+                  and not self.lag_dict.get((after_act, before_act), 0.0))
+
         # Wire predecessor: after_act → new_activity
         if after_act is not None:
             self.forwardDict.setdefault(after_act, []).append(new_activity)
             # Remove the now-bypassed direct edge after_act → before_act
-            if before_act is not None:
+            if bypass:
                 try:
                     self.forwardDict[after_act].remove(before_act)
                 except ValueError:
@@ -1922,7 +1929,7 @@ class Pert:
         if before_act is not None:
             self.backwardDict.setdefault(before_act, []).append(new_activity)
             # Remove the now-bypassed backward edge before_act ← after_act
-            if after_act is not None:
+            if bypass:
                 try:
                     self.backwardDict[before_act].remove(after_act)
                 except ValueError:
@@ -1935,7 +1942,7 @@ class Pert:
                 self.nxgraph.add_edge(after_act, new_activity)
             if before_act is not None:
                 self.nxgraph.add_edge(new_activity, before_act)
-            if after_act is not None and before_act is not None:
+            if bypass:
                 if self.nxgraph.has_edge(after_act, before_act):
                     self.nxgraph.remove_edge(after_act, before_act)
 
