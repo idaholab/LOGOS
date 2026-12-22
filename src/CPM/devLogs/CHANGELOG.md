@@ -2,6 +2,67 @@
 
 ## [Unreleased]
 
+### Behavior change — work does not start in a gap between availability periods (2026-12-22)
+
+An activity now starts only at a time that lies inside an availability period
+of every crew, equipment item and location it needs. Before, the range lookup
+behind the capacity snapshot took the minimum over the periods *overlapping*
+the activity and ignored gaps, so work could start in a gap when the next
+period began shortly after (in `example_10.json`, C101 started at 07:13 although
+HP_TECH is available from 08:00; it now starts at 08:00).
+
+- Work already running may still continue into a gap, as before.
+- Two periods less than 60 s apart (`23:59:59` → `00:00:00`) are continuous
+  (`outage_data.GAP_TOLERANCE`).
+- Only the scheduler's feasibility check changed (`get_*_in_cell`,
+  `*_on_grid`). `get_*_in_range` is unchanged; the constrained-chain analytics
+  use it over the whole schedule horizon.
+- Of 47 plans checked, one random plan with gaps finishes 1 h later; the demo
+  outage's schedule and forecast are unchanged.
+- Tests: `test_snapshot_speedups.py::TestAvailabilityGaps`.
+
+### Performance — capacity snapshots about 1.6x faster per Monte Carlo sample (2026-12-22)
+
+`_build_capacity_snapshots` was 55% of a Monte Carlo sample's time, and 45% of
+scheduling events selected nothing.
+
+- The pools compute availability on the whole snapshot grid in one pass per
+  crew type (`availability_on_grid`, `capacity_on_grid`) instead of one range
+  lookup per cell; consumption is applied over an index range.
+- `_no_candidate_can_start` skips the snapshot when crew counts alone
+  (`availability_upper_bound`) rule out every candidate.
+- 3,000-activity synthetic outage: 0.47 → 0.30 s per sample. 1,305 schedules
+  (87 plans × 5 strategies × 3 duration sets) are identical to the old code.
+- Tests: `test_snapshot_speedups.py` compares the grid methods with the range
+  lookups and whole schedules (including the critical chain, total float,
+  knapsack and look-ahead strategies, and re-plans) with each speedup off.
+
+### Feature — native Monte Carlo of the resource-constrained schedule (2026-12-18)
+
+New module `monte_carlo.py`, exported from `CPM`: `run_monte_carlo`,
+`Empirical`, `ThreePoint`, `LogNormal`, `distribution_from_dict`,
+`MonteCarloResult`. Each sample draws activity durations, runs
+`calculateScheduleWithResources` and records the finish and the
+resource-constrained critical chain; the result gives finish percentiles, the
+chance of finishing by a date and a criticality index. No RAVEN install is
+needed. Manual: `doc/web/source/include/ScheduleManagement/monte_carlo.rst`.
+Demo: `doc/demos/rcpsp/outage_demo/monte_carlo_forecast.py`.
+
+- **Priority policy.** `'baseline'` (default) dispatches every sample in the
+  order the planned schedule started the activities (plan of record);
+  `'per_sample'` re-ranks from each sample's durations, as `BaseCPMmodel` does,
+  and gives the same finishes on the same draws (tested).
+- **Incomplete samples** (missed windows, exhausted budgets) count as not
+  finished, with the blocking activities named, rather than being dropped.
+- **Parallel runs.** `n_workers='auto'` uses the cores when the run is long
+  enough; results do not depend on the number of workers; it falls back to
+  one process, with a warning, when workers cannot start.
+- **`Pert.set_durations(..., extended_metrics=False)`** defers the extended
+  priority metrics until a rule first reads them (`_extended_metrics_stale`),
+  which saved about 1 s per sample at 3,000 activities. The default is
+  unchanged.
+- Tests: `test_monte_carlo.py`.
+
 ### Correctness — replan partial-CPM recomputes priority metrics (RP-l) (2026-09-03, round 2)
 
 Finding RP-l (`devLogs/PERT_MANUAL_REVIEW_2026-09-03.md`). `_generate_info_from`

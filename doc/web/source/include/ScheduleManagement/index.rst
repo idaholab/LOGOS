@@ -30,8 +30,10 @@ and optimization (see :ref:`sec-CPM`). This section is organized as follows.
 It first states the resource-constrained project scheduling problem (RCPSP)
 that the engine addresses. It then describes the ``Pert`` scheduling class,
 which implements the CPM/PERT analysis and the resource-constrained scheduler.
-Next, it documents the available priority rules. A description of the
-heuristic optimization algorithms will follow in a later subsection.
+Next, it documents the available priority rules and the native Monte Carlo
+forecast, which samples activity durations to give finish-date percentiles and
+a per-activity criticality index. A description of the heuristic optimization
+algorithms will follow in a later subsection.
 
 .. The heuristic optimization subsection (GA, GGA, GANS, ALNS) will be added
    as ``heuristics.rst`` in this folder.
@@ -42,3 +44,4 @@ heuristic optimization algorithms will follow in a later subsection.
    rcpsp_overview
    pert
    priority_rules
+   monte_carlo

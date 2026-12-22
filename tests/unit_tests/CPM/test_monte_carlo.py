@@ -17,6 +17,9 @@ Coverage:
 - MonteCarloResult statistics: inverted-CDF percentiles, inf handling, JSON
 - Pert: generateInfo(extended_metrics=False) defers the extended priority
   metrics, and priority_calculation() recomputes them before use
+- RAVEN workflow: per_sample gives the same finish, sample by sample, as the
+  set_durations + schedule loop of ``BaseCPMmodel.run()`` (and the real
+  ``run()`` when RAVEN is installed)
 - Timing check on a synthetic outage of 2,000 activities (slow)
 """
 import json
@@ -677,6 +680,80 @@ class TestDeferredExtendedMetrics:
         p = _load(EXAMPLE_10)
         p.set_durations({a.name: a.duration for a in p.forwardDict})
         assert p._extended_metrics_stale is False
+
+
+# ---------------------------------------------------------------------------
+# Same answer as the RAVEN workflow
+# ---------------------------------------------------------------------------
+
+def _same_draws(dists, n_samples, seed):
+    """The duration samples run_monte_carlo draws: {task_id: array of n_samples}."""
+    return {tid: np.maximum(dists[tid].sample(monte_carlo._task_stream(seed, tid), n_samples), 0.0)
+            for tid in sorted(dists)}
+
+
+def _raven_style_loop(path, draws, n_samples, sgs, priority_rule=""):
+    """
+    What one RAVEN realization of ``BaseCPMmodel.run()`` does, per sample, on a
+    fresh plan: ``set_durations`` with the sampled values, then schedule.
+    """
+    p = _load(path)
+    finishes = []
+    for k in range(n_samples):
+        p.set_durations({tid: float(v[k]) for tid, v in draws.items()})
+        res = p.calculateScheduleWithResources(sgs, priority_rule=priority_rule)
+        finishes.append(float(res["scheduled_duration"])
+                        if res["n_completed"] == res["n_activities"] else math.inf)
+    return np.array(finishes)
+
+
+class TestMatchesRavenWorkflow:
+    """
+    ``priority_policy='per_sample'`` is the RAVEN workflow's policy: each
+    sample re-ranks the activities from its own durations.  On the same draws
+    it must give the same finish, sample by sample, as the loop that
+    ``BaseCPMmodel.run()`` performs.
+    """
+
+    @pytest.mark.parametrize("path,sgs,rule", [
+        (NPP_OUTAGE, "max_use_res_ranked", ""),
+        (EXAMPLE_10, "max_use_res_ranked", ""),
+        (EXAMPLE_10, "first", "lf"),
+    ])
+    def test_per_sample_equals_the_raven_loop(self, path, sgs, rule):
+        n, seed = 12, 7
+        p = _load(path)
+        dists = _spread(p)
+        r = run_monte_carlo(p, dists, n_samples=n, seed=seed, sgs=sgs, priority_rule=rule,
+                            priority_policy="per_sample")
+        expected = _raven_style_loop(path, _same_draws(dists, n, seed), n, sgs, rule)
+        assert np.array_equal(r.finish_hours, expected)
+
+    def test_per_sample_equals_base_cpm_model_run(self):
+        """The same check through the real ``BaseCPMmodel.run()`` (needs RAVEN)."""
+        pytest.importorskip("ravenframework")
+        from CPM.BaseCPMmodel import BaseCPMmodel
+
+        n, seed = 8, 11
+        p = _load(NPP_OUTAGE)
+        dists = _spread(p)
+        r = run_monte_carlo(p, dists, n_samples=n, seed=seed, priority_policy="per_sample")
+        draws = _same_draws(dists, n, seed)
+
+        m = BaseCPMmodel.__new__(BaseCPMmodel)   # bypass the RAVEN base __init__
+        m.pert = _load(NPP_OUTAGE)
+        m.mapping = {f"d_{tid}": (tid, "duration") for tid in draws}
+        m.sgs = "max_use_res_ranked"
+        m.CPtime = "cp_time"
+        m.scheduled_time = "scheduled_time"
+
+        class _Container:
+            pass
+
+        for k in range(n):
+            c = _Container()
+            m.run(c, {f"d_{tid}": np.array([v[k]]) for tid, v in draws.items()})
+            assert float(c.__dict__["scheduled_time"]) == r.finish_hours[k]
 
 
 # ---------------------------------------------------------------------------
