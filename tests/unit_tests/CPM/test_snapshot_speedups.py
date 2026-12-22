@@ -1,5 +1,6 @@
 """
-The two scheduler speedups must not change any schedule.
+The two scheduler speedups must not change any schedule, and work must not
+start in a gap between availability periods.
 
 * Capacity snapshots seed pool availability for the whole grid in one pass
   (``*_on_grid``) instead of one ``*_in_range`` call per grid cell.
@@ -146,15 +147,15 @@ class TestGridMethods:
             grid = _random_grid(rng)
             cells = list(zip(grid, grid[1:]))
             for skill in data.crew_pool.get_all_skills():
-                expect = [data.crew_pool.get_availability_in_range(skill, a, b) for a, b in cells]
+                expect = [data.crew_pool.get_availability_in_cell(skill, a, b) for a, b in cells]
                 expect.append(data.crew_pool.get_availability(skill, grid[-1]))
                 assert data.crew_pool.availability_on_grid(skill, grid) == expect
             for eq in data.equipment_pool.get_all_equipment_ids():
-                expect = [data.equipment_pool.get_availability_in_range(eq, a, b) for a, b in cells]
+                expect = [data.equipment_pool.get_availability_in_cell(eq, a, b) for a, b in cells]
                 expect.append(data.equipment_pool.get_availability(eq, grid[-1]))
                 assert data.equipment_pool.availability_on_grid(eq, grid) == expect
             for loc in data.location_pool.get_all_location_ids():
-                caps = [data.location_pool.get_capacity_in_range(loc, a, b) for a, b in cells]
+                caps = [data.location_pool.get_capacity_in_cell(loc, a, b) for a, b in cells]
                 caps.append(data.location_pool.get_capacity(loc, grid[-1]))
                 tasks, workers = data.location_pool.capacity_on_grid(loc, grid)
                 assert tasks == [c["max_tasks"] for c in caps]
@@ -169,7 +170,7 @@ class TestGridMethods:
         assert data.crew_pool.availability_upper_bound("NOPE", T0) == 0
 
     @pytest.mark.parametrize("seed", range(40))
-    def test_upper_bound_is_the_largest_range_value(self, seed):
+    def test_upper_bound_is_the_largest_cell_value(self, seed):
         data = OutageData.from_dict(_random_plan(seed))
         rng = random.Random(1000 + seed)
         for skill in data.crew_pool.get_all_skills():
@@ -179,10 +180,10 @@ class TestGridMethods:
                 starts = [p["start_date"] for p in data.crew_pool.resources[skill].periods
                           if p["start_date"] > t]
                 ends += [s + timedelta(seconds=1) for s in starts]   # just into each later period
-                values = [data.crew_pool.get_availability_in_range(skill, t, e) for e in ends]
+                values = [data.crew_pool.get_availability_in_cell(skill, t, e) for e in ends]
                 assert data.crew_pool.availability_upper_bound(skill, t) == max(values)
 
-    def test_upper_bound_in_a_gap_is_the_next_period(self):
+    def test_upper_bound_in_a_gap_is_zero(self):
         data = OutageData.from_dict({
             "outage": {"outage_id": "G", "start_date": "2027-01-01", "target_end_date": "2027-02-01",
                        "working_hours_per_day": 24},
@@ -193,10 +194,12 @@ class TestGridMethods:
                 {"start_date": _ts(16), "end_date": _ts(24), "available_count": 5}]}],
             "equipment": [], "locations": []})
         pool = data.crew_pool
-        assert pool.get_availability("M", T0 + timedelta(hours=10)) == 0
-        assert pool.availability_upper_bound("M", T0 + timedelta(hours=10)) == 5
+        assert pool.availability_upper_bound("M", T0 + timedelta(hours=10)) == 0      # in the gap
         assert pool.availability_upper_bound("M", T0 + timedelta(hours=3)) == 2
-        assert pool.availability_upper_bound("M", T0 + timedelta(hours=30)) == 0
+        assert pool.availability_upper_bound("M", T0 + timedelta(hours=16)) == 5
+        assert pool.availability_upper_bound("M", T0 + timedelta(hours=30)) == 0      # after the last
+        # The range minimum still ignores the gap (the analytics rely on it).
+        assert pool.get_availability_in_range("M", T0 + timedelta(hours=10), T0 + timedelta(hours=20)) == 5
 
 
 # ---------------------------------------------------------------------------
@@ -320,3 +323,91 @@ class TestPrecheckFires:
         pert.generateInfo()
         pert.crew_pool = object()
         assert pert._no_candidate_can_start(list(pert.forwardDict), pert.startTime) is False
+
+
+# ---------------------------------------------------------------------------
+# Work does not start in a gap between availability periods
+# ---------------------------------------------------------------------------
+
+def _gap_plan(crew_periods, *, first=7.2, second=4.0, equipment_periods=None, location_periods=None):
+    """START -> A (first h, no crew) -> B (second h, 2 x M) -> END."""
+    b = {"task_id": "B", "duration": second, "successors": ["END"], "is_hold_point": False,
+         "required_resources": [{"skill_type": "M", "crew_count": 2}], "required_equipment": []}
+    if equipment_periods:
+        b["required_equipment"] = [{"equipment_id": "CRANE", "quantity_needed": 1}]
+    if location_periods:
+        b["location_id"] = "BAY"
+    data = {
+        "outage": {"outage_id": "GAP", "start_date": "2027-01-01", "target_end_date": "2027-02-01",
+                   "working_hours_per_day": 24},
+        "tasks": [
+            {"task_id": "START", "duration": 0, "successors": ["A"], "required_resources": [],
+             "required_equipment": [], "is_hold_point": False},
+            {"task_id": "A", "duration": first, "successors": ["B"], "required_resources": [],
+             "required_equipment": [], "is_hold_point": False},
+            b,
+            {"task_id": "END", "duration": 0, "successors": [], "required_resources": [],
+             "required_equipment": [], "is_hold_point": False}],
+        "resources": [{"skill_type": "M", "availability_periods": [
+            {"start_date": _ts(a), "end_date": _ts(z), "available_count": n} for a, z, n in crew_periods]}],
+        "equipment": ([{"equipment_id": "CRANE", "description": "crane", "availability_periods": [
+            {"start_date": _ts(a), "end_date": _ts(z), "quantity_available": 1} for a, z in equipment_periods]}]
+                      if equipment_periods else []),
+        "locations": ([{"location_id": "BAY", "description": "bay", "availability_periods": [
+            {"start_date": _ts(a), "end_date": _ts(z), "max_concurrent_tasks": 1} for a, z in location_periods]}]
+                      if location_periods else []),
+    }
+    pert = Pert(outage_data=OutageData.from_dict(data))
+    pert.generateInfo()
+    logging.disable(logging.CRITICAL)
+    try:
+        pert.calculateScheduleWithResources()
+    finally:
+        logging.disable(logging.NOTSET)
+    start, end = next(a for a in pert.forwardDict if a.returnName() == "B").returnAbsTimes()
+    return (start - T0).total_seconds() / 3600, (end - T0).total_seconds() / 3600
+
+
+class TestAvailabilityGaps:
+    def test_waits_for_the_crew_to_arrive(self):
+        # Ready at 7.2 h; the crew's first period starts at 8 h.
+        assert _gap_plan([(8, 200, 2)]) == (8.0, 12.0)
+
+    def test_waits_through_a_gap_between_periods(self):
+        # Ready at 11 h, inside the gap from 10 h to 14 h.
+        assert _gap_plan([(0, 10, 2), (14, 200, 2)], first=11.0) == (14.0, 18.0)
+
+    def test_starts_at_once_when_the_crew_is_there(self):
+        assert _gap_plan([(0, 10, 2), (14, 200, 2)], first=3.0) == (3.0, 7.0)
+
+    def test_work_already_started_may_run_into_a_gap(self):
+        # Starts at 7 h with the crew there and runs past the 10 h period end, as before.
+        assert _gap_plan([(0, 10, 2), (14, 200, 2)], first=7.0) == (7.0, 11.0)
+
+    def test_equipment_and_locations_follow_the_same_rule(self):
+        crew = [(0, 200, 2)]
+        assert _gap_plan(crew, equipment_periods=[(9, 200)]) == (9.0, 13.0)
+        assert _gap_plan(crew, location_periods=[(9.5, 200)]) == (9.5, 13.5)
+
+    def test_end_of_day_join_is_not_a_gap(self):
+        data = OutageData.from_dict({
+            "outage": {"outage_id": "J", "start_date": "2027-01-01", "target_end_date": "2027-02-01",
+                       "working_hours_per_day": 24},
+            "tasks": [{"task_id": "A", "duration": 1, "successors": [], "required_resources": [],
+                       "required_equipment": [], "is_hold_point": False}],
+            "resources": [{"skill_type": "M", "availability_periods": [
+                {"start_date": "2027-01-01T00:00:00", "end_date": "2027-01-01T23:59:59", "available_count": 3},
+                {"start_date": "2027-01-02T00:00:00", "end_date": "2027-01-05T23:59:59", "available_count": 4}]}],
+            "equipment": [], "locations": []})
+        pool = data.crew_pool
+        in_join = datetime(2027, 1, 1, 23, 59, 59, 500000)
+        assert pool.get_availability_in_cell("M", in_join, in_join + timedelta(hours=2)) == 4
+        assert pool.availability_upper_bound("M", in_join) == 4
+        in_gap = datetime(2027, 1, 5, 23, 59, 59) + timedelta(minutes=5)
+        assert pool.get_availability_in_cell("M", in_gap, in_gap + timedelta(hours=2)) == 0
+
+    def test_the_demo_outage_is_unchanged(self):
+        pert = _plan("npp")
+        pert.generateInfo()
+        finish, completed, *_ = _schedule(pert, "max_use_res_ranked", None)
+        assert (finish, completed) == (319.0, 68)

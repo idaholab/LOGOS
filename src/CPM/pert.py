@@ -4197,9 +4197,18 @@ class Pert:
         # time-invariant pools the min over the cell equals the point value, so
         # this is a no-op on the common path.
         #
+        # A cell that starts in a gap between availability periods is 0: work
+        # cannot start before the crew, equipment or location is there, even if
+        # the cell reaches into the next period (``*_in_cell``; joins of at most
+        # ``outage_data.GAP_TOLERANCE``, such as 23:59:59 → 00:00:00, are not
+        # gaps).  Availability boundaries are scheduling events, so the work is
+        # reconsidered when the next period begins.  Work already running may
+        # continue into a gap, as before.
+        #
         # The pools' ``*_on_grid`` methods apply that rule to the whole grid in
         # one pass (values are identical to the per-cell calls); the per-cell
-        # loop remains for pool objects that do not provide them.
+        # loop remains for pool objects that do not provide them (those without
+        # ``*_in_cell`` fall back to the plain range minimum).
         crew, equip, locs = self.crew_pool, self.equipment_pool, self.location_pool
         res_vals: Dict[str, list] = {}
         eq_vals: Dict[str, list] = {}
@@ -4220,19 +4229,22 @@ class Pert:
                 eq_vals[eq_id] = []
             for loc_id in locs.get_all_location_ids():
                 loc_task_vals[loc_id], loc_worker_vals[loc_id] = [], []
+            crew_cell = getattr(crew, 'get_availability_in_cell', crew.get_availability_in_range)
+            equip_cell = getattr(equip, 'get_availability_in_cell', equip.get_availability_in_range)
+            locs_cell = getattr(locs, 'get_capacity_in_cell', locs.get_capacity_in_range)
             for i, h in enumerate(grid):
                 nxt = grid[i + 1] if i + 1 < len(grid) else h
                 has_cell = nxt > h
                 for skill in res_vals:
                     res_vals[skill].append(
-                        crew.get_availability_in_range(skill, h, nxt)
+                        crew_cell(skill, h, nxt)
                         if has_cell else crew.get_availability(skill, h))
                 for eq_id in eq_vals:
                     eq_vals[eq_id].append(
-                        equip.get_availability_in_range(eq_id, h, nxt)
+                        equip_cell(eq_id, h, nxt)
                         if has_cell else equip.get_availability(eq_id, h))
                 for loc_id in loc_task_vals:
-                    cap = (locs.get_capacity_in_range(loc_id, h, nxt)
+                    cap = (locs_cell(loc_id, h, nxt)
                            if has_cell else locs.get_capacity(loc_id, h))
                     loc_task_vals[loc_id].append(cap['max_tasks'])
                     loc_worker_vals[loc_id].append(cap.get('max_workers'))  # None = unlimited
@@ -4416,11 +4428,10 @@ class Pert:
         A necessary condition only, so it never changes which activities start:
         :meth:`_fits_with_tentative` checks each required crew at every grid
         point from the candidate's start, and the snapshot value there is
-        ``max(0, min availability over the first cell - consumption)``.  The
-        first-cell minimum is at most ``availability_upper_bound(time_index)``
-        (the period containing ``time_index``, or the next one when it falls in
-        a gap, since the range rule ignores gaps), so the snapshot value is at
-        most ``max(0, that bound - consumption at time_index)``.  If every
+        ``max(0, first-cell availability - consumption)``.  The first-cell
+        availability is at most ``availability_upper_bound(time_index)`` (the
+        period containing ``time_index``; 0 in a gap), so the snapshot value is
+        at most ``max(0, that bound - consumption at time_index)``.  If every
         candidate needs more of some crew (counting its substitutes) than that,
         none fits, nothing is applied, and the event selects nothing — so the
         snapshot need not be built.
