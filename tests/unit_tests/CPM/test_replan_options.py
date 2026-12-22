@@ -16,6 +16,11 @@ Coverage:
   their starts; an already-started pin is ignored; unknown pins are rejected
 - Release times are cleared after the replan, also when it fails
 - Change report: moved starts, finish before/after
+- Plan-of-record order (default): a no-change replan gives the plan back on
+  every example, for several rules and the priority-ordered strategies;
+  external priorities are restored; 'reoptimize' keeps the old re-ranking;
+  when the old order would miss a window, the replan falls back to
+  re-optimizing and says why; no trial run when nothing can be dropped
 - compare_replans: the plan is left unchanged, default alternatives, settings
   reproduce the row when applied with replan, input checks
 """
@@ -241,6 +246,113 @@ class TestFrozenNextShift:
 
 
 # ---------------------------------------------------------------------------
+# Plan-of-record order
+# ---------------------------------------------------------------------------
+
+J301 = str(REPO_ROOT / "doc" / "demos" / "rcpsp" / "examples" / "j301_1.json")
+
+
+def _planned_with(path, sgs="max_use_res_ranked", rule=""):
+    p = Pert.from_json_file(path, schema_path=SCHEMA_PATH)
+    p.generateInfo()
+    p.calculateScheduleWithResources(sgs, priority_rule=rule)
+    return p
+
+
+def _finish(p):
+    return max(_hours(p, a.returnAbsTimes()[1]) for a in p.forwardDict
+               if a.returnAbsTimes()[1] is not None)
+
+
+class TestPlanOfRecord:
+
+    @pytest.mark.parametrize("path", EXAMPLES + [NPP], ids=os.path.basename)
+    @pytest.mark.parametrize("sgs,rule", [("max_use_res_ranked", ""),
+                                          ("max_use_res_ranked", "lf"),
+                                          ("first", "")])
+    def test_no_change_replan_gives_the_plan_back(self, path, sgs, rule):
+        base = _planned_with(path, sgs, rule)
+        before = _starts(base)
+        for frac in (0.1, 0.25, 0.5, 0.75):
+            p = copy.deepcopy(base)
+            r = p.replan(round(frac * _finish(base), 1), sgs=sgs, priority_rule=rule)
+            assert r["changes"]["n_moved"] == 0, frac
+            assert r["changes"]["sequence"] == "plan_of_record"
+            assert r["changes"]["sequence_note"] is None
+            assert _starts(p) == pytest.approx(before, abs=1e-3)
+
+    def test_reoptimize_keeps_the_old_re_ranking(self):
+        """The re-ranking that a no-change replan used to do can move work."""
+        base = _planned_with(J301)
+        p = copy.deepcopy(base)
+        r = p.replan(22.5, sequence="reoptimize")
+        assert r["changes"]["sequence"] == "reoptimize"
+        assert r["changes"]["n_moved"] > 0
+        assert r["changes"]["finish_after_hours"] > r["changes"]["finish_before_hours"]
+        p = copy.deepcopy(base)
+        assert p.replan(22.5)["changes"]["n_moved"] == 0
+
+    def test_external_priorities_are_restored(self, monkeypatch):
+        p = _planned()
+        mine = {a.name: float(i) for i, a in enumerate(p.forwardDict)}
+        p.priorities = dict(mine)
+        p.replan(40.0)
+        assert p.priorities == mine
+        p.priorities = None
+        p.replan(60.0)
+        assert p.priorities is None
+
+        def boom(*args, **kwargs):
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(p, "calculateScheduleWithResources_from", boom)
+        p.priorities = dict(mine)
+        with pytest.raises(RuntimeError):
+            p.replan(80.0)
+        assert p.priorities == mine
+
+    def test_falls_back_when_the_old_order_would_miss_a_window(self):
+        """With mechanics cut, keeping the old order lets T18 slip past T19's window."""
+        cut = [{"skill_type": "MECHANIC", "from_hour": 40, "new_count": 4}]
+        p = _planned()
+        r = p.replan(40.0, resource_updates=cut)
+        c = r["changes"]
+        assert c["sequence_requested"] == "plan_of_record" and c["sequence"] == "reoptimize"
+        assert "T19" in c["sequence_note"] and "re-optimized" in c["sequence_note"]
+        assert r["n_completed"] == r["n_activities"] and not r.get("window_violations")
+        strict = _planned()._replan_once(40.0, resource_updates=cut)   # no fallback
+        assert strict["n_completed"] < strict["n_activities"]
+
+    def test_no_trial_when_nothing_can_be_dropped(self, monkeypatch):
+        p = _planned_with(J301)
+        assert not p._replan_can_drop_work()
+        assert _planned()._replan_can_drop_work()   # windows and dose budgets
+        calls = []
+        real = Pert._replan_once
+
+        def counting(self, *args, **kwargs):
+            calls.append(kwargs.get("sequence"))
+            return real(self, *args, **kwargs)
+
+        monkeypatch.setattr(Pert, "_replan_once", counting)
+        p.replan(10.0)
+        assert calls == ["plan_of_record"]
+
+    def test_order_rule(self):
+        """Ranked by planned start; ties by the given priorities; new work joins
+        at its ready hour after the planned work of that hour; unstarted last."""
+        from CPM.pert import plan_order_priorities
+        pr = plan_order_priorities({"A": 5.0, "B": 2.0, "C": 5.0, "D": None},
+                                   tie_break={"A": 1.0, "C": 9.0}, joined={"NEW": 5.0})
+        assert sorted(pr, key=pr.get, reverse=True) == ["B", "C", "A", "NEW", "D"]
+        assert len(set(pr.values())) == len(pr) and max(pr.values()) == 1.0
+
+    def test_invalid_sequence(self):
+        with pytest.raises(ValueError, match="sequence"):
+            _planned().replan(40.0, sequence="best")
+
+
+# ---------------------------------------------------------------------------
 # Pins
 # ---------------------------------------------------------------------------
 
@@ -320,12 +432,16 @@ class TestCompareReplans:
     def test_default_alternatives(self):
         p = _planned()
         rows = self._compare(p)
-        assert [r["name"] for r in rows] == ["next shift fixed", "next shift free"]
-        assert rows[0]["settings"] == {"freeze_hours": 12.0, "pinned": []}
+        assert [r["name"] for r in rows] == ["next shift fixed", "next shift free",
+                                             "next shift free, re-optimized"]
+        assert rows[0]["settings"] == {"freeze_hours": 12.0, "pinned": [],
+                                       "sequence": "plan_of_record"}
+        assert rows[2]["settings"]["sequence"] == "reoptimize"
         rows = self._compare(p, pinned=["T12"])
         assert [r["name"] for r in rows] == ["next shift fixed", "next shift free",
+                                             "next shift free, re-optimized",
                                              "next shift free, no pins"]
-        assert rows[1]["settings"]["pinned"] == ["T12"] and rows[2]["settings"]["pinned"] == []
+        assert rows[1]["settings"]["pinned"] == ["T12"] and rows[3]["settings"]["pinned"] == []
 
     def test_rows_match_a_replan_with_the_same_settings(self):
         base = _planned()
@@ -339,6 +455,9 @@ class TestCompareReplans:
             assert row["finish_change_hours"] == pytest.approx(
                 c["finish_after_hours"] - c["finish_before_hours"])
             assert row["n_moved"] == c["n_moved"]
+            shifts = [abs(m["shift_hours"]) for m in c["moved"] if m["shift_hours"] is not None]
+            assert row["total_move_hours"] == pytest.approx(sum(shifts))
+            assert row["largest_move_hours"] == pytest.approx(max(shifts, default=0.0))
             assert row["n_kept"] == len(c["kept"]) and row["n_not_kept"] == len(c["not_kept"])
             nxt = [m for m in c["moved"] if m["old_start_hours"] < 52.0]
             fol = [m for m in c["moved"] if 52.0 <= m["old_start_hours"] < 64.0]
@@ -356,6 +475,8 @@ class TestCompareReplans:
         p = _planned()
         with pytest.raises(TypeError, match="freeze_hours"):
             p.compare_replans(40.0, freeze_hours=12.0)
+        with pytest.raises(TypeError, match="sequence"):
+            p.compare_replans(40.0, sequence="reoptimize")
         with pytest.raises(ValueError, match="shift_hours"):
             p.compare_replans(40.0, shift_hours=0)
         with pytest.raises(ValueError, match="empty"):

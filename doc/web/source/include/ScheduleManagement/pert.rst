@@ -256,13 +256,26 @@ Scenario updates, multi-mode, and replanning
   rescheduled with the rest. The result's ``changes`` entry lists the activities
   that were kept and not kept, with the reason, and every activity whose start
   moved, with the old and new start.
+
+  ``sequence`` sets the order of the remaining work. With
+  ``'plan_of_record'`` (**default**) it keeps the order of the plan being
+  replaced, and a new activity joins at its earliest start. A replan with no
+  changes then gives the plan back, and a change only moves the work it
+  affects. This holds for the strategies that start work in priority order
+  (``max_use_res_ranked`` and ``first``). With ``'reoptimize'`` the remaining
+  work is ranked again by ``priority_rule``, which can find an earlier finish
+  but can also move work that no change touched. Keeping the old order does not
+  see how much slack an activity has left before a time window closes, so when
+  a change makes the old order miss a window or leave work unscheduled, the
+  replan re-optimizes instead if that does better, and says so in
+  ``changes['sequence_note']``.
 - **compare_replans(current_time_hours, alternatives=None, shift_hours=12,
   pinned=None, ...)**: run several replan settings on copies of the plan and
   return one row per setting: the finish and its change, how many activities
-  move in the next shift and the one after, the largest move, and how many
+  move in the next shift and the one after, the largest and the total move, and how many
   frozen or pinned activities were kept. By default it compares *next shift
-  fixed* with *next shift free*, plus *next shift free, no pins* when pins are
-  given, which shows what the pins cost. The plan itself is not changed; the
+  fixed*, *next shift free*, and *next shift free, re-optimized*, plus *next
+  shift free, no pins* when pins are given, which shows what the pins cost. The plan itself is not changed; the
   chosen row's ``settings`` are passed to ``replan``.
 - **clone_for_analysis()**: return an independent copy of the ``Pert``
   object for what-if analysis that leaves the original unchanged.
