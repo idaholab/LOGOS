@@ -238,7 +238,32 @@ Scenario updates, multi-mode, and replanning
   order the candidates.
 - **replan(current_time_hours, ...)**: replan the rest of the schedule from a
   mid-outage snapshot. Completed and in-progress work is frozen and the
-  remaining activities are rescheduled.
+  remaining activities are rescheduled. Two options limit how much of the plan
+  moves:
+
+  - ``freeze_hours`` keeps the next shift as briefed. Every activity planned
+    to start within that many hours keeps its planned start, and no other
+    activity, including a new one, starts before the window ends.
+  - ``pinned`` lists activities that keep their planned start wherever it is,
+    for example because a vendor crew is booked. The not-yet-started work
+    leading to a pinned activity keeps its planned start too, since the pin
+    cannot hold otherwise; other work may still start earlier.
+
+  Kept activities reserve their crews, equipment, and location from their
+  planned start. An activity cannot be kept when a predecessor now finishes
+  after its planned start (it now follows a new activity, or an in-progress
+  predecessor overran) or when what it needs is no longer available; it is then
+  rescheduled with the rest. The result's ``changes`` entry lists the activities
+  that were kept and not kept, with the reason, and every activity whose start
+  moved, with the old and new start.
+- **compare_replans(current_time_hours, alternatives=None, shift_hours=12,
+  pinned=None, ...)**: run several replan settings on copies of the plan and
+  return one row per setting: the finish and its change, how many activities
+  move in the next shift and the one after, the largest move, and how many
+  frozen or pinned activities were kept. By default it compares *next shift
+  fixed* with *next shift free*, plus *next shift free, no pins* when pins are
+  given, which shows what the pins cost. The plan itself is not changed; the
+  chosen row's ``settings`` are passed to ``replan``.
 - **clone_for_analysis()**: return an independent copy of the ``Pert``
   object for what-if analysis that leaves the original unchanged.
 

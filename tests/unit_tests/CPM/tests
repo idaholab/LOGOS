@@ -136,6 +136,10 @@
     type  = 'RavenPython'
     input = 'run_cpm_pytests.py test_replan.py'
   [../]
+  [./cpm_replan_options]
+    type  = 'RavenPython'
+    input = 'run_cpm_pytests.py test_replan_options.py'
+  [../]
   [./cpm_replan_resources]
     type  = 'RavenPython'
     input = 'run_cpm_pytests.py test_replan_resources.py'
