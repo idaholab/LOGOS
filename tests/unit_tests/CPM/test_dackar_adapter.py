@@ -11,6 +11,7 @@ and is skipped when DACKAR is not installed.
 """
 import copy
 import json
+import os
 
 import pytest
 
@@ -108,8 +109,9 @@ class TestLoadAndBuild:
 
     def test_existing_version_id_is_kept(self, plan_json):
         data = copy.deepcopy(plan_json)
-        data["outage"]["version_id"] = "P6-UPDATE-7"
-        assert LogosScheduleAdapter({"X": data}).load("X").outage_config["version_id"] == "P6-UPDATE-7"
+        data["outage"]["version_id"] = "P6-UPDATE-7"  # not in outage_schema.json
+        ad = LogosScheduleAdapter({"X": data}, validate=False)
+        assert ad.load("X").outage_config["version_id"] == "P6-UPDATE-7"
 
     def test_unknown_outage_raises(self, adapter):
         with pytest.raises(KeyError, match="no plan configured"):
@@ -118,6 +120,19 @@ class TestLoadAndBuild:
     def test_bad_plans_type_raises(self):
         with pytest.raises(TypeError):
             LogosScheduleAdapter(["not", "a", "mapping"])
+
+    def test_invalid_plan_is_rejected(self, plan_json):
+        bad = copy.deepcopy(plan_json)
+        del bad["outage"]["start_date"]
+        with pytest.raises(ValueError, match="outage_schema.json"):
+            LogosScheduleAdapter({"X": bad}).load("X")
+
+    def test_validation_can_be_switched_off(self, plan_json):
+        data = copy.deepcopy(plan_json)
+        data["tasks"][0]["unexpected_field"] = 1  # schema allows no extra keys
+        with pytest.raises(ValueError):
+            LogosScheduleAdapter({"X": data}).load("X")
+        assert LogosScheduleAdapter({"X": data}, validate=False).load("X").tasks
 
     def test_build_returns_a_pert_with_cpm_data(self, adapter):
         pert = adapter.build(adapter.load("RF-22"))
@@ -165,6 +180,34 @@ class TestAssessInsertion:
         assert lead["planned_finish_hours"] == pytest.approx(no_lead["planned_finish_hours"] + 4.0)
         assert any("lead time" in n for n in lead["notes"])
 
+    def test_updated_plan_file_is_picked_up(self, plan_json, tmp_path):
+        path = tmp_path / "plan.json"
+        path.write_text(json.dumps(plan_json), encoding="utf-8")
+        ad = LogosScheduleAdapter({"RF-22": str(path)})
+        before = ad.assess_insertion(_request())["baseline_finish_hours"]
+        assert ad.assess_insertion(_request())["baseline_finish_hours"] == before  # reused
+        longer = copy.deepcopy(plan_json)
+        t11 = next(t for t in longer["tasks"] if t["task_id"] == "T11")
+        t11["duration"] += 50.0
+        path.write_text(json.dumps(longer), encoding="utf-8")
+        st = os.stat(path)
+        os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+        assert ad.assess_insertion(_request())["baseline_finish_hours"] > before
+
+    def test_changed_dict_plan_is_picked_up(self, plan_json):
+        data = copy.deepcopy(plan_json)
+        ad = LogosScheduleAdapter({"RF-22": data})
+        before = ad.assess_insertion(_request())["baseline_finish_hours"]
+        next(t for t in data["tasks"] if t["task_id"] == "T11")["duration"] += 50.0
+        assert ad.assess_insertion(_request())["baseline_finish_hours"] > before
+
+    def test_callable_plans_are_reloaded_every_call(self):
+        calls = []
+        ad = LogosScheduleAdapter(lambda oid, ver: calls.append(1) or NPP_OUTAGE)
+        ad.assess_insertion(_request(emergent_task={"duration_distribution": None}))
+        ad.assess_insertion(_request(emergent_task={"duration_distribution": None}))
+        assert len(calls) == 2
+
     def test_plan_is_not_mutated_between_requests(self, adapter):
         first = adapter.assess_insertion(_request())
         second = adapter.assess_insertion(_request())  # same task id again: no clash
@@ -180,6 +223,18 @@ class TestAssessInsertion:
             "required_resources": [{"skill_type": "PAINTER", "crew_count": 1}]}))
         assert any("'PAINTER' is not used by the plan" in n for n in resp["notes"])
         assert resp["n_incomplete"] == 0
+
+    def test_crew_beyond_capacity_is_flagged(self, adapter):
+        resp = adapter.assess_insertion(_request(emergent_task={
+            "required_resources": [{"skill_type": "MECHANIC", "crew_count": 999}]}))
+        assert any("never has more than" in n for n in resp["notes"])
+        assert resp["n_incomplete"] == resp["n_samples"]
+        assert resp["finish_hours"]["p50"] is None
+
+    def test_unknown_location_is_dropped_with_a_note(self, adapter):
+        resp = adapter.assess_insertion(_request(emergent_task={"location_id": "NOWHERE"}))
+        assert any("'NOWHERE' is not in the plan" in n for n in resp["notes"])
+        assert resp["finish_hours"]["p50"] is not None
 
     def test_custom_alias(self):
         ad = LogosScheduleAdapter({"RF-22": NPP_OUTAGE}, skill_aliases={"pipefitter": "WELDER"})
@@ -222,6 +277,9 @@ class TestAssessInsertion:
         ({"emergent_task": {"task_id": "T11"}}, ValueError, "already exists"),
         ({"insertion": {"after_task_id": "NOPE"}}, KeyError, "NOPE"),
         ({"insertion": {"lead_hours": -2}}, ValueError, "lead_hours"),
+        ({"n_samples": 0}, ValueError, "n_samples"),
+        ({"n_samples": True}, ValueError, "n_samples"),
+        ({"n_samples": 2.5}, ValueError, "n_samples"),
         ({"emergent_task": {"duration_distribution": {"type": "beta"}}}, ValueError, "beta"),
     ])
     def test_malformed_requests_raise(self, adapter, over, err, match):

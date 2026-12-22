@@ -27,6 +27,19 @@ The request and response of :meth:`LogosScheduleAdapter.assess_insertion` are
 plain JSON-ready dicts; the contract is documented on that method and in
 DACKAR's ``dackar.outage.schedule_engine`` module.
 
+.. note:: **Keep the two sides of the contract in step.**  DACKAR's
+   ``src/dackar/outage/schedule_engine.py`` (module docstring and
+   ``RESPONSE_REQUIRED_KEYS``) defines the request and response; DACKAR's
+   tests use a fake engine.  ``tests/unit_tests/CPM/test_dackar_adapter.py``
+   checks this implementation against a copy of the required keys, and its
+   end-to-end tests run DACKAR's Stage E through this adapter when DACKAR is
+   installed (they are skipped otherwise).  Change both repositories together.
+
+Plans are validated against ``outage_schema.json`` when loaded from a path or
+a dict, and the scheduling network built from a plan is reused only while its
+source is unchanged (same file modification time, or same dict content), so
+an updated working schedule is picked up on the next call.
+
 What the engine computes
 ------------------------
 The emergent job is inserted after ``insertion.after_task_id`` and before
@@ -49,15 +62,18 @@ uncertain here; plan-wide uncertainty is a separate forecast.
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import logging
 import math
 import os
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple, Union
 
 from .monte_carlo import distribution_from_dict, run_monte_carlo
 from .outage_data import OutageData
 from .pert import Pert
+from .validate_outage_data import OutageDataValidator
 
 logger = logging.getLogger(__name__)
 
@@ -79,14 +95,42 @@ DEFAULT_SKILL_ALIASES: Dict[str, str] = {
 PlanSource = Union[str, os.PathLike, Mapping, OutageData]
 PlanSpec = Union[Mapping[Any, PlanSource], Callable[[str, str], PlanSource]]
 
+SCHEMA_PATH = str(Path(__file__).with_name('outage_schema.json'))
 
-def _plan_from_source(source: PlanSource) -> OutageData:
+DEFAULT_N_SAMPLES = 1000
+
+
+def _validate_plan(raw: Mapping, label: str) -> None:
+    ok, errors, _warnings = OutageDataValidator(schema_path=SCHEMA_PATH).validate(dict(raw))
+    if not ok:
+        shown = "\n".join(f"- {e}" for e in errors[:20])
+        raise ValueError(f"plan {label} failed outage_schema.json validation:\n{shown}")
+
+
+def _plan_from_source(source: PlanSource, validate: bool = True) -> OutageData:
     if isinstance(source, OutageData):
         return copy.deepcopy(source)
     if isinstance(source, Mapping):
-        return OutageData.from_dict(copy.deepcopy(dict(source)))
-    with open(source, 'r', encoding='utf-8') as f:
-        return OutageData.from_dict(json.load(f))
+        raw = copy.deepcopy(dict(source))
+        label = 'given as a dict'
+    else:
+        with open(source, 'r', encoding='utf-8') as f:
+            raw = json.load(f)
+        label = repr(os.fspath(source))
+    if validate:
+        _validate_plan(raw, label)
+    return OutageData.from_dict(raw)
+
+
+def _fingerprint(source: PlanSource) -> Optional[tuple]:
+    """Identity of a plan source, for reuse of its built network; ``None`` = never reuse."""
+    if isinstance(source, OutageData):
+        return None
+    if isinstance(source, Mapping):
+        blob = json.dumps(source, sort_keys=True, default=str).encode('utf-8')
+        return ('dict', hashlib.sha256(blob).hexdigest())
+    st = os.stat(source)
+    return ('path', os.path.realpath(source), st.st_mtime_ns, st.st_size)
 
 
 class LogosScheduleAdapter:
@@ -112,12 +156,16 @@ class LogosScheduleAdapter:
     skill_aliases : mapping, optional
         Extra discipline → skill-type aliases, merged over
         :data:`DEFAULT_SKILL_ALIASES`.
+    validate : bool, optional
+        Validate plans loaded from a path or dict against
+        ``outage_schema.json`` (default True).
     """
 
     def __init__(self, plans: PlanSpec, *, sgs: str = 'max_use_res_ranked',
                  priority_rule: str = '', priority_policy: str = 'baseline',
                  n_workers: int = 1,
-                 skill_aliases: Optional[Mapping[str, str]] = None) -> None:
+                 skill_aliases: Optional[Mapping[str, str]] = None,
+                 validate: bool = True) -> None:
         if not callable(plans) and not isinstance(plans, Mapping):
             raise TypeError("plans must be a mapping or a callable (outage_id, version) -> source")
         self._plans = plans
@@ -127,7 +175,8 @@ class LogosScheduleAdapter:
         self.n_workers = n_workers
         self.skill_aliases = {**DEFAULT_SKILL_ALIASES,
                               **{k.upper(): v for k, v in (skill_aliases or {}).items()}}
-        self._pert_cache: Dict[Tuple[str, str], Pert] = {}
+        self.validate = validate
+        self._pert_cache: Dict[Tuple[str, str], Tuple[tuple, Pert]] = {}
 
     # ── Stage E: schedule_loader ──────────────────────────────────────────
 
@@ -138,18 +187,29 @@ class LogosScheduleAdapter:
         ------
         KeyError
             If no plan is configured for the outage.
+        ValueError
+            If the plan fails schema validation.
         """
-        if callable(self._plans) and not isinstance(self._plans, Mapping):
+        return self._load_source(outage_id, version, self._source(outage_id, version))
+
+    def _callable_plans(self) -> bool:
+        return callable(self._plans) and not isinstance(self._plans, Mapping)
+
+    def _source(self, outage_id: str, version: str) -> PlanSource:
+        if self._callable_plans():
             source = self._plans(outage_id, version)
         elif (outage_id, version) in self._plans:
             source = self._plans[(outage_id, version)]
         elif outage_id in self._plans:
             source = self._plans[outage_id]
         else:
-            raise KeyError(f"no plan configured for outage {outage_id!r} (version {version!r})")
+            source = None
         if source is None:
             raise KeyError(f"no plan configured for outage {outage_id!r} (version {version!r})")
-        data = _plan_from_source(source)
+        return source
+
+    def _load_source(self, outage_id: str, version: str, source: PlanSource) -> OutageData:
+        data = _plan_from_source(source, validate=self.validate)
         data.outage_config.setdefault('version_id', f"{outage_id}::{version}")
         return data
 
@@ -227,7 +287,11 @@ class LogosScheduleAdapter:
         lead = float(insertion.get('lead_hours') or 0.0)
         if lead < 0:
             raise ValueError("request.insertion.lead_hours must be >= 0")
-        n_samples = int(request.get('n_samples') or 1000)
+        n_samples = request.get('n_samples')
+        if n_samples is None:
+            n_samples = DEFAULT_N_SAMPLES
+        if isinstance(n_samples, bool) or not isinstance(n_samples, int) or n_samples < 1:
+            raise ValueError(f"request.n_samples must be a positive int, got {n_samples!r}")
         seed = request.get('seed')
 
         plan = self._plan_pert(outage_id, version)
@@ -239,6 +303,12 @@ class LogosScheduleAdapter:
 
         notes: List[str] = []
         resources = self._map_resources(task.get('required_resources') or [], plan, notes)
+        location = task.get('location_id')
+        locations = getattr(getattr(plan, 'location_pool', None), 'locations', None) or {}
+        if location and location not in locations:
+            notes.append(f"Location {location!r} is not in the plan; the job is modelled "
+                         "without a location.")
+            location = None
 
         baseline = plan.clone_for_analysis()
         rule = self.priority_rule
@@ -260,8 +330,8 @@ class LogosScheduleAdapter:
                'description': task.get('description') or task_id,
                'successors': [before_id] if before_id else [],
                'required_resources': resources}
-        if task.get('location_id'):
-            job['location_id'] = task['location_id']
+        if location:
+            job['location_id'] = location
         modified.insert_task(job, after_task_id=job_after, before_task_id=before_id)
         modified.resetInfo()
         modified.generateInfo()
@@ -325,14 +395,28 @@ class LogosScheduleAdapter:
     # ── helpers ──────────────────────────────────────────────────────────
 
     def _plan_pert(self, outage_id: str, version: str) -> Pert:
+        """Built network for the plan, rebuilt whenever its source changed.
+
+        Plans from a callable, or given as an ``OutageData``, are never
+        reused: they can change without notice.
+        """
         key = (outage_id, version)
-        if key not in self._pert_cache:
-            self._pert_cache[key] = self.build(self.load(outage_id, version))
-        return self._pert_cache[key]
+        source = self._source(outage_id, version)
+        fp = None if self._callable_plans() else _fingerprint(source)
+        cached = self._pert_cache.get(key)
+        if fp is not None and cached is not None and cached[0] == fp:
+            return cached[1]
+        pert = self.build(self._load_source(outage_id, version, source))
+        if fp is not None:
+            self._pert_cache[key] = (fp, pert)
+        else:
+            self._pert_cache.pop(key, None)
+        return pert
 
     def _map_resources(self, requirements, plan: Pert, notes: List[str]) -> List[dict]:
         """Map DACKAR crew requirements onto the plan's skill types."""
-        known = set(getattr(getattr(plan, 'crew_pool', None), 'resources', None) or {})
+        pool = getattr(getattr(plan, 'crew_pool', None), 'resources', None) or {}
+        known = set(pool)
         mapped: List[dict] = []
         for req in requirements:
             raw = req.get('skill_type') or req.get('discipline')
@@ -344,6 +428,10 @@ class LogosScheduleAdapter:
                 notes.append(f"Skill {raw!r} is not used by the plan; the job is modelled "
                              "without that crew requirement.")
                 continue
+            peak = pool[skill].get_max_availability()
+            if count > peak:
+                notes.append(f"The job needs {count} {skill} but the plan never has more than "
+                             f"{peak}; it cannot start, so every sample will be incomplete.")
             mapped.append({'skill_type': skill, 'crew_count': count})
         return mapped
 
