@@ -30,10 +30,20 @@ interface for callers such as DACKAR.
 
 Priority policy
 ---------------
-``priority_policy='baseline'`` (the default) fixes the activity priorities once,
-from the *planned* durations, and keeps them for every sample.  This models
-executing a plan whose task order was set before the durations were known,
-the usual non-anticipative policy for stochastic RCPSP.
+``priority_policy='baseline'`` (the default) fixes the task order once and
+keeps it for every sample: the plan of record.  The plan is scheduled with the
+rule on the *planned* durations, and every sample then dispatches the
+activities in the order that schedule started them.  This models executing a
+plan whose sequence was set before the durations were known, the usual
+non-anticipative policy for stochastic RCPSP.
+
+The order is taken from the schedule rather than from the rule's values
+because many rules rank most activities equally (the default slack-based
+ordering gives almost every activity off the critical path the same value).
+With tied values, a sampled duration can change which activity wins a crew,
+and the sample is scheduled to a different plan: even a sample in which every
+activity runs longer can then finish *before* the plan.  ``pert.priorities``,
+when set, is used as given instead.
 
 ``priority_policy='per_sample'`` recomputes the priorities from each sample's
 durations, as ``BaseCPMmodel`` does.  It lets the dispatching rule "see"
@@ -489,6 +499,60 @@ def _task_stream(seed: int, task_id: str) -> np.random.Generator:
     return np.random.default_rng([seed, zlib.crc32(task_id.encode('utf-8'))])
 
 
+def plan_order_priorities(starts: Mapping[str, Optional[float]],
+                          tie_break: Optional[Mapping[str, float]] = None,
+                          joined: Optional[Mapping[str, float]] = None) -> Dict[str, float]:
+    """
+    Priorities that dispatch a plan in the order of its schedule.
+
+    Parameters
+    ----------
+    starts : mapping
+        ``{task_id: start hour}`` of the scheduled plan (``None``: never
+        started, ranked last).
+    tie_break : mapping, optional
+        ``{task_id: priority}`` (higher first) that orders activities with the
+        same start, typically the rule's own values.
+    joined : mapping, optional
+        ``{task_id: ready hour}`` for activities added to the plan (e.g. an
+        emergent job): each enters at its ready hour, after the planned
+        activities that start at the same hour.
+
+    Returns
+    -------
+    dict
+        ``{task_id: value}``, higher first, all distinct, in ``(0, 1]``.
+    """
+    tie_break = tie_break or {}
+    keys = [(math.inf if start is None else float(start), 0,
+             -float(tie_break.get(name, 0.0)), name) for name, start in starts.items()]
+    keys += [(float(hour), 1, 0.0, name) for name, hour in (joined or {}).items()]
+    keys.sort()
+    n = len(keys)
+    return {key[3]: 1.0 - rank / n for rank, key in enumerate(keys)}
+
+
+def schedule_start_hours(pert) -> Dict[str, Optional[float]]:
+    """``{task_id: start hour}`` of the last schedule run (``None``: not started)."""
+    t0 = pert.startTime
+    out: Dict[str, Optional[float]] = {}
+    for name, act in _activity_map(pert).items():
+        start = getattr(act, 'startTime', None)
+        out[name] = (None if start is None or t0 is None
+                     else (start - t0).total_seconds() / 3600.0)
+    return out
+
+
+def _plan_of_record(pert, priority_rule: str, sgs: str) -> Dict[str, float]:
+    """Fixed order for the baseline policy: the plan's own schedule order."""
+    if pert.priorities:
+        return dict(pert.priorities)
+    rule_values = _baseline_priorities(pert, priority_rule)
+    pert.priorities = rule_values
+    pert.calculateScheduleWithResources(sgs, priority_rule='')
+    return plan_order_priorities(schedule_start_hours(pert), rule_values)
+
+
 def _baseline_priorities(pert, priority_rule: str) -> Dict[str, float]:
     """Fixed ``{task_id: priority}`` (higher first) from the planned durations."""
     if pert.priorities:
@@ -598,9 +662,10 @@ def run_monte_carlo(pert, distributions: Mapping[str, Union[Distribution, Mappin
         ordering.  Ignored when ``pert.priorities`` is set, which then fixes
         the order.
     priority_policy : {'baseline', 'per_sample'}, optional
-        ``'baseline'`` (default) fixes priorities from the planned durations;
-        ``'per_sample'`` recomputes them from each sample's durations (see
-        the module docstring).
+        ``'baseline'`` (default) dispatches every sample in the order the
+        planned schedule started the activities (the plan of record);
+        ``'per_sample'`` recomputes the rule's priorities from each sample's
+        durations (see the module docstring).
     n_workers : int, optional
         Processes to spread the samples over (default 1: run in this
         process).  Each worker gets its own copy of the plan; the draws are
@@ -665,7 +730,7 @@ def run_monte_carlo(pert, distributions: Mapping[str, Union[Distribution, Mappin
     try:
         pert.generateInfo()
         if priority_policy == 'baseline':
-            pert.priorities = _baseline_priorities(pert, priority_rule)
+            pert.priorities = _plan_of_record(pert, priority_rule, sgs)
             run_rule = ''
         else:
             run_rule = priority_rule

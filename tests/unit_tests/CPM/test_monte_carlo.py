@@ -32,7 +32,8 @@ from conftest import REPO_ROOT, SCHEMA_PATH, assert_valid_schedule
 from CPM.activity import Activity
 from CPM.monte_carlo import (
     SWANSON_PROBABILITIES, Empirical, LogNormal, MonteCarloResult, ThreePoint,
-    distribution_from_dict, run_monte_carlo)
+    _baseline_priorities, distribution_from_dict, plan_order_priorities, run_monte_carlo,
+    schedule_start_hours)
 from CPM.outage_data import EquipmentPool, LocationPool, OutageData, ResourcePool
 from CPM.pert import Pert
 
@@ -422,6 +423,60 @@ class TestPriorityPolicy:
         b = run_monte_carlo(p, dists, n_samples=8, seed=3, priority_policy="per_sample")
         assert a.planned_duration == pytest.approx(b.planned_duration)
         assert not np.array_equal(a.finish_hours, b.finish_hours)
+
+
+class TestPlanOfRecord:
+    """The baseline policy dispatches every sample in the plan's schedule order."""
+
+    def test_plan_order_priorities(self):
+        prio = plan_order_priorities({"A": 0.0, "B": 5.0, "C": 5.0, "D": None},
+                                     {"B": 0.2, "C": 0.9}, {"X": 5.0})
+        # Same start: the rule's value breaks the tie; a joined activity comes
+        # after the planned ones starting at its ready hour; never-started last.
+        assert sorted(prio, key=prio.get, reverse=True) == ["A", "C", "B", "X", "D"]
+        assert len(set(prio.values())) == len(prio)
+        assert all(0.0 < v <= 1.0 for v in prio.values())
+        assert plan_order_priorities({}) == {}
+
+    @pytest.mark.parametrize("rule", ["", "lf", "np"])
+    def test_planned_duration_is_the_rules_schedule(self, rule):
+        p = _load(NPP_OUTAGE)
+        ref = p.clone_for_analysis()
+        ref.priorities = _baseline_priorities(ref, rule)
+        expected = ref.calculateScheduleWithResources(priority_rule="")["scheduled_duration"]
+        r = run_monte_carlo(p, _spread(p, 1.0, 1.2), n_samples=4, seed=2, priority_rule=rule)
+        assert r.planned_duration == pytest.approx(expected)
+
+    def test_planned_schedule_replays_exactly(self):
+        p = _load(NPP_OUTAGE)
+        p.priorities = _baseline_priorities(p, "")
+        p.calculateScheduleWithResources(priority_rule="")
+        starts = schedule_start_hours(p)
+        p.priorities = plan_order_priorities(starts, p.priorities)
+        p.calculateScheduleWithResources(priority_rule="")
+        assert schedule_start_hours(p) == starts
+
+    @pytest.mark.parametrize("rule", ["", "lf"])
+    def test_longer_durations_never_finish_before_the_plan(self, rule):
+        # Regression: with the default rule's tied values frozen, some samples
+        # in which every activity ran longer finished up to 71 h before the plan,
+        # because the sample was scheduled to a different sequence.
+        p = _load(NPP_OUTAGE)
+        r = run_monte_carlo(p, _spread(p, 1.0, 1.3), n_samples=60, seed=3, priority_rule=rule)
+        done = r.finish_hours[np.isfinite(r.finish_hours)]
+        assert len(done) > 0
+        assert done.min() >= r.planned_duration - 1e-6
+
+    def test_caller_priorities_are_used_as_given(self):
+        p = _load(EXAMPLE_10)
+        names = [a.name for a in p.forwardDict]
+        given = {n: 1.0 - i / len(names) for i, n in enumerate(names)}
+        p.priorities = dict(given)
+        ref = p.clone_for_analysis()
+        expected = ref.calculateScheduleWithResources(priority_rule="")["scheduled_duration"]
+        r = run_monte_carlo(p, _spread(p), n_samples=4, seed=1)
+        assert r.planned_duration == pytest.approx(expected)
+        assert p.priorities == given
 
 
 # ---------------------------------------------------------------------------
