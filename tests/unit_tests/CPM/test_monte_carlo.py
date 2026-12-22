@@ -21,6 +21,7 @@ Coverage:
 """
 import json
 import math
+import os
 import random
 import time
 from datetime import datetime
@@ -31,9 +32,10 @@ import pytest
 from conftest import REPO_ROOT, SCHEMA_PATH, assert_valid_schedule
 from CPM.activity import Activity
 from CPM.monte_carlo import (
-    SWANSON_PROBABILITIES, Empirical, LogNormal, MonteCarloResult, ThreePoint,
-    _baseline_priorities, distribution_from_dict, plan_order_priorities, run_monte_carlo,
-    schedule_start_hours)
+    AUTO_MIN_SAMPLES_PER_WORKER, AUTO_PARALLEL_MIN_SECONDS, SWANSON_PROBABILITIES,
+    Empirical, LogNormal, MonteCarloResult, ThreePoint, _baseline_priorities, auto_workers,
+    distribution_from_dict, plan_order_priorities, run_monte_carlo, schedule_start_hours)
+import CPM.monte_carlo as monte_carlo
 from CPM.outage_data import EquipmentPool, LocationPool, OutageData, ResourcePool
 from CPM.pert import Pert
 
@@ -372,6 +374,8 @@ class TestRunnerContract:
         ({"priority_policy": "oracle"}, ValueError),
         ({"priority_rule": "no_such_rule"}, ValueError),
         ({"n_workers": 0}, ValueError),
+        ({"n_workers": "all"}, ValueError),
+        ({"n_workers": 1.5}, ValueError),
     ])
     def test_rejects_bad_arguments(self, kwargs, exc):
         p = _chain([4.0, 3.0])
@@ -392,6 +396,80 @@ class TestRunnerContract:
         p.startTime = None
         with pytest.raises(ValueError):
             run_monte_carlo(p, {"T0": ThreePoint(2, 4, 8)})
+
+
+# ---------------------------------------------------------------------------
+# Parallel runs
+# ---------------------------------------------------------------------------
+
+class _FailingPool:
+    """Stands in for ProcessPoolExecutor when worker processes cannot start."""
+
+    def __init__(self, *args, **kwargs):
+        raise self.error
+
+    error: Exception = OSError("no processes")
+
+
+class TestParallel:
+    def test_auto_stays_serial_for_quick_runs(self):
+        assert auto_workers(1000, 0.001, cpu_count=12) == 1
+        just_under = (AUTO_PARALLEL_MIN_SECONDS - 0.1) / 100
+        assert auto_workers(100, just_under, cpu_count=12) == 1
+
+    def test_auto_uses_the_cores_for_long_runs(self):
+        assert auto_workers(1000, 0.3, cpu_count=12) == 12
+        assert auto_workers(1000, 0.3, cpu_count=1) == 1
+
+    def test_auto_keeps_a_minimum_of_samples_per_worker(self):
+        n = 5 * AUTO_MIN_SAMPLES_PER_WORKER
+        assert auto_workers(n, 10.0, cpu_count=12) == 5
+
+    def test_auto_gives_the_serial_answer(self, monkeypatch):
+        p = _load(EXAMPLE_10)
+        a = run_monte_carlo(p, _spread(p), n_samples=24, seed=4)
+        # Force 'auto' to choose workers on this small plan.
+        monkeypatch.setattr(monte_carlo, "AUTO_PARALLEL_MIN_SECONDS", 0.0)
+        b = run_monte_carlo(p, _spread(p), n_samples=24, seed=4, n_workers="auto")
+        assert b.n_workers > 1 or (os.cpu_count() or 1) < 2
+        assert np.array_equal(a.finish_hours, b.finish_hours)
+        assert a.criticality == b.criticality
+        assert b.to_dict()["n_workers"] == b.n_workers
+
+    def test_quick_auto_run_reports_one_worker(self):
+        p = _chain([4.0, 3.0])
+        r = run_monte_carlo(p, {"T0": ThreePoint(2, 4, 8)}, n_samples=20, seed=1,
+                            n_workers="auto")
+        assert r.n_workers == 1
+        assert r.to_dict()["n_workers"] == 1
+
+    def test_workers_capped_at_the_sample_count(self):
+        p = _load(EXAMPLE_10)
+        r = run_monte_carlo(p, _spread(p), n_samples=3, seed=2, n_workers=8)
+        assert r.n_workers == 3
+
+    @pytest.mark.parametrize("error", [OSError("no processes"), RuntimeError("bootstrapping")])
+    def test_falls_back_to_one_process(self, monkeypatch, caplog, error):
+        p = _load(EXAMPLE_10)
+        a = run_monte_carlo(p, _spread(p), n_samples=12, seed=5)
+        monkeypatch.setattr(_FailingPool, "error", error)
+        monkeypatch.setattr(monte_carlo, "ProcessPoolExecutor", _FailingPool)
+        with caplog.at_level("WARNING", logger=monte_carlo.logger.name):
+            b = run_monte_carlo(p, _spread(p), n_samples=12, seed=5, n_workers=4)
+        assert b.n_workers == 1
+        assert np.array_equal(a.finish_hours, b.finish_hours)
+        assert "__main__" in caplog.text
+        assert _durations(p) == {x.name: x.duration for x in p.forwardDict}
+
+    def test_a_starting_worker_does_not_fall_back(self, monkeypatch):
+        # A worker importing an unguarded script must fail fast rather than
+        # run every sample itself.
+        p = _load(EXAMPLE_10)
+        monkeypatch.setattr(_FailingPool, "error", RuntimeError("bootstrapping"))
+        monkeypatch.setattr(monte_carlo, "ProcessPoolExecutor", _FailingPool)
+        monkeypatch.setattr(monte_carlo, "_starting_worker", lambda: True)
+        with pytest.raises(RuntimeError, match="bootstrapping"):
+            run_monte_carlo(p, _spread(p), n_samples=12, seed=5, n_workers=4)
 
 
 # ---------------------------------------------------------------------------

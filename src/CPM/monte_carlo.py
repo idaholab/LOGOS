@@ -66,16 +66,30 @@ infinite finish rather than dropped: it counts as "not finished" in
 infinite when incomplete samples reach into its tail.  Leaving such samples
 out would make the forecast look better than it is.  The criticality index and
 the mean are computed over completed samples only.
+
+Parallel runs
+-------------
+``n_workers`` spreads the samples over processes; ``n_workers='auto'`` uses
+the machine's cores when the run is long enough to pay for starting them
+(estimated from the planned schedule, which is run first).  The draws are
+fixed before the split, so the result does not depend on the number of
+workers.  On platforms that start processes by *spawning* (macOS and Windows),
+a script that calls :func:`run_monte_carlo` with workers must guard its entry
+point with ``if __name__ == "__main__":``.  If the worker processes cannot be
+started the run falls back to a single process, with a warning.
 """
 from __future__ import annotations
 
 import contextlib
 import logging
 import math
+import multiprocessing
+import os
 import pickle
 import time
 import zlib
 from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Dict, Iterable, Mapping, Optional, Sequence, Tuple, Union
@@ -99,6 +113,14 @@ _Z80 = 0.8416212335729143
 """Standard normal quantile at 0.80."""
 
 _DUMMY_NAMES = frozenset(('START', 'END'))
+
+#: ``n_workers='auto'`` stays in one process when the samples are estimated to
+#: take less than this many seconds there (starting a worker costs about a
+#: second).
+AUTO_PARALLEL_MIN_SECONDS = 4.0
+
+#: ``n_workers='auto'`` gives every worker at least this many samples.
+AUTO_MIN_SAMPLES_PER_WORKER = 4
 
 
 # ---------------------------------------------------------------------------
@@ -420,6 +442,7 @@ class MonteCarloResult:
     elapsed_seconds: float = 0.0
     window_missed: Dict[str, int] = field(default_factory=dict)
     blocked: Dict[str, int] = field(default_factory=dict)
+    n_workers: int = 1
 
     @property
     def n_completed(self) -> int:
@@ -474,6 +497,7 @@ class MonteCarloResult:
             'criticality': dict(self.criticality),
             'distributions': dict(self.distributions),
             'elapsed_seconds': self.elapsed_seconds,
+            'n_workers': self.n_workers,
         }
         out['probability_of_meeting_plan'] = \
             self.probability_of_finishing_by(self.planned_duration)
@@ -630,11 +654,54 @@ def _merge_counts(into: Dict[str, int], part: Mapping[str, int]) -> None:
         into[key] = into.get(key, 0) + count
 
 
+def auto_workers(n_samples: int, seconds_per_sample: float,
+                 cpu_count: Optional[int] = None) -> int:
+    """
+    Processes for ``n_workers='auto'``.
+
+    One process when the samples would take less than
+    ``AUTO_PARALLEL_MIN_SECONDS`` in one process; otherwise up to every core,
+    keeping at least ``AUTO_MIN_SAMPLES_PER_WORKER`` samples per worker.
+    """
+    cores = cpu_count or os.cpu_count() or 1
+    if cores < 2 or n_samples * max(seconds_per_sample, 0.0) < AUTO_PARALLEL_MIN_SECONDS:
+        return 1
+    return max(1, min(cores, n_samples // AUTO_MIN_SAMPLES_PER_WORKER))
+
+
+def _starting_worker() -> bool:
+    """True while this process is a worker still importing the main script."""
+    return bool(getattr(multiprocessing.current_process(), '_inheriting', False))
+
+
+def _run_parallel(pert, ids, draws, n_samples, n_workers, sgs, run_rule):
+    """Samples split over ``n_workers`` processes; ``None`` if they cannot start."""
+    # The plan is pickled after the baseline priorities are set, so every
+    # worker schedules with the same fixed order.
+    pert_bytes = pickle.dumps(pert)
+    chunks = np.array_split(np.arange(n_samples), n_workers)
+    try:
+        with ProcessPoolExecutor(max_workers=n_workers) as pool:
+            return list(pool.map(_worker, [pert_bytes] * n_workers, [ids] * n_workers,
+                                 [draws] * n_workers, [c.tolist() for c in chunks],
+                                 [sgs] * n_workers, [run_rule] * n_workers))
+    except (BrokenProcessPool, OSError, RuntimeError) as exc:
+        if _starting_worker():
+            # Inside a worker that is importing an unguarded script: fail fast so
+            # the worker exits and only the main process falls back.
+            raise
+        logger.warning(
+            "Monte Carlo: worker processes could not run (%s: %s); running the %d samples "
+            "in one process.  A script that uses workers on macOS or Windows needs an "
+            "'if __name__ == \"__main__\":' guard.", type(exc).__name__, exc, n_samples)
+        return None
+
+
 def run_monte_carlo(pert, distributions: Mapping[str, Union[Distribution, Mapping]],
                     n_samples: int = 1000, seed: Optional[int] = None, *,
                     sgs: str = 'max_use_res_ranked', priority_rule: str = '',
                     priority_policy: str = 'baseline',
-                    n_workers: int = 1) -> MonteCarloResult:
+                    n_workers: Union[int, str] = 1) -> MonteCarloResult:
     """
     Monte Carlo of the resource-constrained schedule.
 
@@ -666,9 +733,11 @@ def run_monte_carlo(pert, distributions: Mapping[str, Union[Distribution, Mappin
         planned schedule started the activities (the plan of record);
         ``'per_sample'`` recomputes the rule's priorities from each sample's
         durations (see the module docstring).
-    n_workers : int, optional
+    n_workers : int or 'auto', optional
         Processes to spread the samples over (default 1: run in this
-        process).  Each worker gets its own copy of the plan; the draws are
+        process).  ``'auto'`` uses up to every core when the samples are
+        estimated to take more than ``AUTO_PARALLEL_MIN_SECONDS`` in one
+        process, and one process otherwise (see the module docstring).  Each worker gets its own copy of the plan; the draws are
         fixed per sample before the split, so the result does not depend on
         ``n_workers``.
 
@@ -686,8 +755,9 @@ def run_monte_carlo(pert, distributions: Mapping[str, Union[Distribution, Mappin
     """
     if isinstance(n_samples, bool) or not isinstance(n_samples, int) or n_samples < 1:
         raise ValueError(f"n_samples must be a positive int, got {n_samples!r}")
-    if isinstance(n_workers, bool) or not isinstance(n_workers, int) or n_workers < 1:
-        raise ValueError(f"n_workers must be a positive int, got {n_workers!r}")
+    if n_workers != 'auto' and (isinstance(n_workers, bool) or not isinstance(n_workers, int)
+                                or n_workers < 1):
+        raise ValueError(f"n_workers must be a positive int or 'auto', got {n_workers!r}")
     if priority_policy not in PRIORITY_POLICIES:
         raise ValueError(f"priority_policy must be one of {PRIORITY_POLICIES}, got {priority_policy!r}")
     if not pert.startTime:
@@ -734,22 +804,22 @@ def run_monte_carlo(pert, distributions: Mapping[str, Union[Distribution, Mappin
             run_rule = ''
         else:
             run_rule = priority_rule
+        t_base = time.perf_counter()
         base = pert.calculateScheduleWithResources(sgs, priority_rule=run_rule)
+        seconds_per_sample = time.perf_counter() - t_base
         planned_duration = float(base['scheduled_duration'])
         planned_cpm = float(base['cpm_duration'])
 
+        if n_workers == 'auto':
+            n_workers = auto_workers(n_samples, seconds_per_sample)
         n_workers = min(n_workers, n_samples)
-        if n_workers == 1:
+        parts = None
+        if n_workers > 1:
+            parts = _run_parallel(pert, ids, draws, n_samples, n_workers, sgs, run_rule)
+            if parts is None:
+                n_workers = 1
+        if parts is None:
             parts = [_run_samples(pert, ids, draws, range(n_samples), sgs, run_rule)]
-        else:
-            # The plan is pickled after the baseline priorities are set, so
-            # every worker schedules with the same fixed order.
-            pert_bytes = pickle.dumps(pert)
-            chunks = np.array_split(np.arange(n_samples), n_workers)
-            with ProcessPoolExecutor(max_workers=n_workers) as pool:
-                parts = list(pool.map(_worker, [pert_bytes] * n_workers, [ids] * n_workers,
-                                      [draws] * n_workers, [c.tolist() for c in chunks],
-                                      [sgs] * n_workers, [run_rule] * n_workers))
         for part in parts:
             finishes[part['columns']] = part['finishes']
             n_incomplete += part['n_incomplete']
@@ -765,8 +835,8 @@ def run_monte_carlo(pert, distributions: Mapping[str, Union[Distribution, Mappin
     if n_incomplete:
         logger.warning("Monte Carlo: %d of %d samples did not complete every activity "
                        "(recorded as not finished)", n_incomplete, n_samples)
-    logger.info("Monte Carlo: %d samples (%d activities sampled) in %.1f s",
-                n_samples, len(ids), elapsed)
+    logger.info("Monte Carlo: %d samples (%d activities sampled) in %.1f s on %d process(es)",
+                n_samples, len(ids), elapsed, n_workers)
 
     return MonteCarloResult(
         n_samples=n_samples,
@@ -783,5 +853,6 @@ def run_monte_carlo(pert, distributions: Mapping[str, Union[Distribution, Mappin
         distributions={tid: d.to_dict() for tid, d in dists.items()},
         elapsed_seconds=elapsed,
         window_missed=window_missed,
+        n_workers=n_workers,
         blocked=blocked,
     )
