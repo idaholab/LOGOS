@@ -1,0 +1,223 @@
+{
+  "description": "Outage demo (synthetic): plant data that P6 does not hold.",
+  "resources": {
+    "RCT": {
+      "resource_type": "consumable",
+      "dose_budget_per_worker_mrem": 400
+    }
+  },
+  "equipment": {},
+  "locations": [
+    {
+      "location_id": "REACTOR_CAVITY",
+      "description": "Reactor cavity and refueling pool (radiological controlled area)",
+      "is_confined_space": true,
+      "zone_type": "permit",
+      "availability_periods": [
+        {
+          "start_date": "2025-04-07T00:00:00",
+          "end_date": "2025-04-24T23:59:59",
+          "max_concurrent_tasks": 1,
+          "max_concurrent_workers": 6,
+          "reason": "Full outage — one task at a time, radiological permit limit"
+        }
+      ]
+    },
+    {
+      "location_id": "SG_BAY",
+      "description": "Steam generator bay (both SG alcoves)",
+      "is_confined_space": false,
+      "zone_type": "physical",
+      "availability_periods": [
+        {
+          "start_date": "2025-04-07T00:00:00",
+          "end_date": "2025-04-24T23:59:59",
+          "max_concurrent_tasks": 2,
+          "max_concurrent_workers": 10,
+          "reason": "Full outage — two SG alcoves available simultaneously"
+        }
+      ]
+    },
+    {
+      "location_id": "CONTAINMENT",
+      "description": "Reactor containment building",
+      "is_confined_space": false,
+      "zone_type": "physical",
+      "availability_periods": [
+        {
+          "start_date": "2025-04-07T00:00:00",
+          "end_date": "2025-04-08T00:00:00",
+          "max_concurrent_tasks": 0,
+          "max_concurrent_workers": 0,
+          "reason": "Initial 24h containment isolation — no entry permitted"
+        },
+        {
+          "start_date": "2025-04-08T00:00:00",
+          "end_date": "2025-04-24T23:59:59",
+          "max_concurrent_tasks": 3,
+          "max_concurrent_workers": 15,
+          "reason": "Containment access authorized after initial isolation"
+        }
+      ]
+    },
+    {
+      "location_id": "TURBINE_HALL",
+      "description": "Turbine building — main floor",
+      "is_confined_space": false,
+      "zone_type": "physical",
+      "availability_periods": [
+        {
+          "start_date": "2025-04-07T00:00:00",
+          "end_date": "2025-04-24T23:59:59",
+          "max_concurrent_tasks": 2,
+          "max_concurrent_workers": 12,
+          "reason": "Full outage period"
+        }
+      ]
+    },
+    {
+      "location_id": "AUX_BUILDING",
+      "description": "Auxiliary building — EDG room, RHR pump rooms, CCW system",
+      "is_confined_space": false,
+      "zone_type": "physical",
+      "availability_periods": [
+        {
+          "start_date": "2025-04-07T00:00:00",
+          "end_date": "2025-04-24T23:59:59",
+          "max_concurrent_tasks": 3,
+          "max_concurrent_workers": 20,
+          "reason": "Full outage — up to 3 simultaneous work packages in auxiliary building"
+        }
+      ]
+    },
+    {
+      "location_id": "ELEC_ROOM",
+      "description": "Main electrical switchgear room",
+      "is_confined_space": false,
+      "zone_type": "permit",
+      "availability_periods": [
+        {
+          "start_date": "2025-04-07T00:00:00",
+          "end_date": "2025-04-24T23:59:59",
+          "max_concurrent_tasks": 1,
+          "max_concurrent_workers": 4,
+          "reason": "Full outage — single work permit at a time in switchgear room"
+        }
+      ]
+    }
+  ],
+  "consumables": [
+    {
+      "item_id": "AC_SUIT",
+      "description": "Anti-contamination protective suits (single-use)",
+      "total_quantity": 10,
+      "restocks": [
+        {
+          "delivery_hour": 96,
+          "quantity": 20
+        }
+      ]
+    }
+  ],
+  "plant_systems": [
+    {
+      "system_id": "ECCS_A",
+      "description": "Emergency Core Cooling System — Train A",
+      "valid_states": [
+        "OOS",
+        "OPERATIONAL"
+      ]
+    },
+    {
+      "system_id": "ECCS_B",
+      "description": "Emergency Core Cooling System — Train B",
+      "valid_states": [
+        "OOS",
+        "OPERATIONAL"
+      ]
+    },
+    {
+      "system_id": "SFP_COOLING",
+      "description": "Spent Fuel Pool cooling system (two-train redundant)",
+      "valid_states": [
+        "TRAIN_1_OOS",
+        "TRAIN_2_OOS",
+        "NORMAL"
+      ]
+    }
+  ],
+  "safety_functions": [
+    {
+      "safety_function_id": "ECCS",
+      "description": "Emergency Core Cooling System — mutual exclusion enforced via explicit precedence (T14 precedes T16)",
+      "train_ids": [
+        "TRAIN_A",
+        "TRAIN_B"
+      ],
+      "plant_system_id": "ECCS_A",
+      "max_trains_oos_simultaneously": 1
+    }
+  ],
+  "task_overrides": {
+    "T22": {
+      "modes": [
+        {
+          "mode_id": "normal",
+          "duration": 24.0,
+          "required_resources": [
+            {
+              "skill_type": "RCT",
+              "crew_count": 2
+            }
+          ],
+          "required_equipment": [
+            {
+              "equipment_id": "EC_RIG",
+              "quantity_needed": 1
+            }
+          ],
+          "dose_rate_mrem_per_hour": 5.0
+        },
+        {
+          "mode_id": "crash",
+          "duration": 16.0,
+          "required_resources": [
+            {
+              "skill_type": "RCT",
+              "crew_count": 3
+            }
+          ],
+          "required_equipment": [
+            {
+              "equipment_id": "EC_RIG",
+              "quantity_needed": 2
+            }
+          ],
+          "dose_rate_mrem_per_hour": 6.0
+        }
+      ]
+    },
+    "T24": {
+      "required_resources": [
+        {
+          "skill_type": "MECHANIC",
+          "crew_count": 4,
+          "alternative_skill_types": [
+            "WELDER"
+          ]
+        }
+      ]
+    },
+    "T26": {
+      "required_resources": [
+        {
+          "skill_type": "MECHANIC",
+          "crew_count": 4,
+          "alternative_skill_types": [
+            "WELDER"
+          ]
+        }
+      ]
+    }
+  }
+}

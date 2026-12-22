@@ -1,0 +1,813 @@
+"""
+Tests for the P6 XER → PRISM plan converter (CPM.p6_to_prism).
+
+* Round trip: the outage demo plan written as a P6 export
+  (doc/demos/rcpsp/p6_import/make_npp_p6_export.py) converts back to
+  doc/demos/rcpsp/outage_demo/npp_outage.json, apart from what P6 cannot hold,
+  and the converted plan schedules exactly like the original.
+* One test per conversion rule, on small inline exports.
+"""
+from __future__ import annotations
+
+import importlib.util
+import json
+import logging
+import sys
+import pytest
+
+from conftest import REPO_ROOT, SCHEMA_PATH
+from CPM.p6_to_prism import (
+    ConversionError,
+    SiteMapping,
+    convert_xer,
+    main,
+    read_xer,
+)
+from CPM.pert import Pert
+
+_GENERATOR = REPO_ROOT / "doc" / "demos" / "rcpsp" / "p6_import" / "make_npp_p6_export.py"
+_spec = importlib.util.spec_from_file_location("make_npp_p6_export", _GENERATOR)
+fixture = importlib.util.module_from_spec(_spec)
+_write_bytecode, sys.dont_write_bytecode = sys.dont_write_bytecode, True   # no __pycache__ in doc/
+_spec.loader.exec_module(fixture)
+sys.dont_write_bytecode = _write_bytecode
+
+# ---------------------------------------------------------------------------
+# Round trip
+# ---------------------------------------------------------------------------
+
+
+def _canonical(plan):
+    """Drop what P6 cannot carry: limit reasons, and an explicit zero earliest start."""
+    plan = json.loads(json.dumps(plan))
+    for t in plan["tasks"]:
+        if t.get("window_earliest_start_hours") == 0:
+            t.pop("window_earliest_start_hours")
+    for key in ("resources", "equipment"):
+        for item in plan[key]:
+            for period in item["availability_periods"]:
+                period.pop("reason", None)
+    return plan
+
+
+@pytest.fixture(scope="module")
+def npp():
+    return convert_xer(fixture.XER_PATH, fixture.MAPPING_PATH, fixture.SUPPLEMENT_PATH,
+                       project="UNIT2_RFO_SPRING")
+
+
+class TestDemoRoundTrip:
+    def test_gives_back_the_plan(self, npp):
+        original = json.loads(fixture.PLAN_PATH.read_text(encoding="utf-8"))
+        assert _canonical(npp.plan) == _canonical(original)
+
+    def test_report_is_clean(self, npp):
+        rep = npp.report
+        assert rep.ok and not rep.warnings
+        assert rep.encoding == "cp1252"
+        assert rep.counts["activities"] == 68
+        assert rep.counts["links"] == 89
+        assert (rep.counts["crews"], rep.counts["equipment"], rep.counts["consumables"]) == (4, 3, 1)
+        notes = {(i.category, tuple(i.items)) for i in rep.issues}
+        assert ("activities", ("LOE-100",)) in notes
+        assert ("resources", ("OUTAGE_MGR",)) in notes
+
+    def test_limit_rows_before_the_outage_are_clipped(self, npp):
+        crews = {r["skill_type"]: r for r in npp.plan["resources"]}
+        assert crews["ELECTRICIAN"]["availability_periods"][0]["start_date"] == "2025-04-07T00:00:00"
+
+    def test_needs_a_project_when_the_file_holds_two(self):
+        with pytest.raises(ConversionError, match="UNIT1_RFO_FALL"):
+            convert_xer(fixture.XER_PATH, fixture.MAPPING_PATH, fixture.SUPPLEMENT_PATH)
+        with pytest.raises(ConversionError, match="not in the file"):
+            convert_xer(fixture.XER_PATH, project="NOPE")
+
+    def test_the_other_project_converts_on_its_own(self):
+        r = convert_xer(fixture.XER_PATH, project="UNIT1_RFO_FALL")
+        ids = [t["task_id"] for t in r.plan["tasks"]]
+        assert ids == ["START", "U1-A100", "U1-A200", "U1-A300", "END"]
+        assert r.plan["tasks"][1]["description"] == "Unit 1 breaker alignment — placeholder"
+        mech = r.plan["resources"][0]
+        assert mech["skill_type"] == "MECHANIC"
+        assert mech["availability_periods"] == [{"start_date": "2025-10-06T00:00:00",
+                                                 "end_date": "2025-10-28T23:59:59",
+                                                 "available_count": 6}]
+
+    def test_committed_fixture_is_up_to_date(self):
+        assert fixture.main(["--check"]) == 0
+
+
+# ---------------------------------------------------------------------------
+# Inline exports
+# ---------------------------------------------------------------------------
+
+TASK_FIELDS = ["task_id", "proj_id", "wbs_id", "clndr_id", "task_type", "status_code", "task_code",
+               "task_name", "target_drtn_hr_cnt", "remain_drtn_hr_cnt", "cstr_type", "cstr_date",
+               "cstr_type2", "cstr_date2"]
+
+
+def _task(p6_id, code, hours, *, ttype="TT_Task", status="TK_NotStart", remain=None, clndr="1",
+          cstr=("", ""), cstr2=("", ""), wbs="10"):
+    return [p6_id, "100", wbs, clndr, ttype, status, code, f"Activity {code}", str(hours),
+            str(hours if remain is None else remain), cstr[0], cstr[1], cstr2[0], cstr2[1]]
+
+
+def _write(tmp_path, tables, *, header=True, encoding="utf-8", name="t.xer"):
+    lines = ["ERMHDR\t19.12\t2025-01-01\tProject\tadmin"] if header else []
+    for tname, (fields, rows) in tables.items():
+        lines += [f"%T\t{tname}", "%F\t" + "\t".join(fields)]
+        lines += ["%R\t" + "\t".join(str(c) for c in row) for row in rows]
+    lines.append("%E")
+    path = tmp_path / name
+    path.write_bytes(("\r\n".join(lines) + "\r\n").encode(encoding))
+    return path
+
+
+def _export(tmp_path, tasks, links=(), *, rsrc=(), rates=(), assign=(), calendars=None, extra=None,
+            data_date="", **kw):
+    tables = {
+        "PROJECT": (["proj_id", "proj_short_name", "clndr_id", "plan_start_date", "plan_end_date",
+                     "last_recalc_date"],
+                    [["100", "OUT-1", "1", "2025-04-07 00:00", "2025-04-20 00:00", data_date]]),
+        "CALENDAR": (["clndr_id", "clndr_name", "day_hr_cnt"],
+                     calendars or [["1", "24x7", "24"], ["2", "Day shift", "10"]]),
+        "PROJWBS": (["wbs_id", "proj_id", "parent_wbs_id", "proj_node_flag", "wbs_short_name"],
+                    [["10", "100", "", "Y", "ROOT"], ["11", "100", "10", "N", "PKG_A"],
+                     ["12", "100", "11", "N", "PKG_A_SUB"]]),
+        "TASK": (TASK_FIELDS, tasks),
+        "TASKPRED": (["task_pred_id", "task_id", "pred_task_id", "pred_type", "lag_hr_cnt"],
+                     [[str(900 + i), s, p, t, lag] for i, (p, s, t, lag) in enumerate(links)]),
+    }
+    if rsrc:
+        tables["RSRC"] = (["rsrc_id", "rsrc_short_name", "rsrc_name", "rsrc_type"], list(rsrc))
+    if rates:
+        tables["RSRCRATE"] = (["rsrc_rate_id", "rsrc_id", "max_qty_per_hr", "start_date"],
+                              [[str(800 + i), *r] for i, r in enumerate(rates)])
+    if assign:
+        tables["TASKRSRC"] = (["taskrsrc_id", "task_id", "rsrc_id", "target_qty_per_hr", "target_qty",
+                               "role_id"],
+                              [[str(700 + i), *a, *([""] * (5 - len(a)))] for i, a in enumerate(assign)])
+    tables.update(extra or {})
+    return _write(tmp_path, tables, **kw)
+
+
+def _tasks(result):
+    return {t["task_id"]: t for t in result.plan["tasks"]}
+
+
+def _issue(result, category, contains=""):
+    return [i for i in result.report.issues if i.category == category and contains in i.message]
+
+
+def _chain(*specs):
+    return [_task(str(i + 1), code, h) for i, (code, h) in enumerate(specs)]
+
+
+# ---------------------------------------------------------------------------
+# Links
+# ---------------------------------------------------------------------------
+
+class TestLinks:
+    def test_finish_to_start_with_lag(self, tmp_path):
+        r = convert_xer(_export(tmp_path, _chain(("A", 4), ("B", 2)), [("1", "2", "PR_FS", "3")]))
+        assert _tasks(r)["A"]["successors"] == [{"task_id": "B", "lag_hours": 3}]
+        assert r.report.ok and not r.report.warnings
+
+    @pytest.mark.parametrize("ltype", ["PR_SS", "PR_FF", "PR_SF", "SS"])
+    def test_other_link_types_become_finish_to_start(self, tmp_path, ltype):
+        r = convert_xer(_export(tmp_path, _chain(("A", 4), ("B", 2)), [("1", "2", ltype, "1")]))
+        assert _tasks(r)["A"]["successors"] == [{"task_id": "B", "lag_hours": 1}]
+        assert _issue(r, "links", "converted to finish-to-start")
+
+    def test_other_link_types_can_be_dropped(self, tmp_path):
+        r = convert_xer(_export(tmp_path, _chain(("A", 4), ("B", 2)), [("1", "2", "PR_SS", "0")]),
+                        non_fs_links="drop")
+        assert "B" not in _tasks(r)["A"]["successors"]
+        assert _issue(r, "links", "left out")
+
+    def test_other_link_types_can_be_refused(self, tmp_path):
+        with pytest.raises(ConversionError, match="not finish-to-start"):
+            convert_xer(_export(tmp_path, _chain(("A", 4), ("B", 2)), [("1", "2", "PR_FF", "0")]),
+                        non_fs_links="error")
+
+    def test_negative_lag_becomes_zero(self, tmp_path):
+        r = convert_xer(_export(tmp_path, _chain(("A", 4), ("B", 2)), [("1", "2", "PR_FS", "-2")]))
+        assert _tasks(r)["A"]["successors"] == ["B"]
+        assert _issue(r, "links", "Negative lags")
+
+    def test_duplicate_links_keep_the_largest_lag(self, tmp_path):
+        r = convert_xer(_export(tmp_path, _chain(("A", 4), ("B", 2)),
+                                [("1", "2", "PR_FS", "1"), ("1", "2", "PR_SS", "5")]))
+        assert _tasks(r)["A"]["successors"] == [{"task_id": "B", "lag_hours": 5}]
+        assert _issue(r, "links", "merged")
+
+    def test_links_to_other_projects_are_dropped(self, tmp_path):
+        r = convert_xer(_export(tmp_path, _chain(("A", 4)), [("999", "1", "PR_FS", "0")]))
+        assert _issue(r, "links", "other projects")
+
+    def test_loop_is_an_error(self, tmp_path):
+        r = convert_xer(_export(tmp_path, _chain(("A", 4), ("B", 2)),
+                                [("1", "2", "PR_FS", "0"), ("2", "1", "PR_FS", "0")]))
+        assert not r.report.ok and _issue(r, "links", "loop")
+
+
+# ---------------------------------------------------------------------------
+# Activities, durations, calendars
+# ---------------------------------------------------------------------------
+
+class TestActivities:
+    def test_start_and_end_added(self, tmp_path):
+        r = convert_xer(_export(tmp_path, _chain(("A", 4), ("B", 2)), [("1", "2", "PR_FS", "0")]))
+        t = _tasks(r)
+        assert list(t) == ["START", "A", "B", "END"]
+        assert t["START"]["successors"] == ["A"] and t["B"]["successors"] == ["END"]
+        assert t["START"]["duration"] == pytest.approx(0.001)
+
+    def test_start_and_end_optional(self, tmp_path):
+        r = convert_xer(_export(tmp_path, _chain(("A", 4))), add_start_end=False)
+        assert list(_tasks(r)) == ["A"]
+
+    def test_milestones_and_level_of_effort(self, tmp_path):
+        tasks = [_task("1", "M1", 0, ttype="TT_Mile"), _task("2", "A", 8),
+                 _task("3", "LOE", 50, ttype="TT_LOE"), _task("4", "Z", 0)]
+        r = convert_xer(_export(tmp_path, tasks, [("1", "2", "PR_FS", "0"), ("2", "3", "PR_SS", "0")]),
+                        milestone_hours=0.01)
+        t = _tasks(r)
+        assert "LOE" not in t
+        assert t["M1"]["duration"] == pytest.approx(0.01) and t["Z"]["duration"] == pytest.approx(0.01)
+        assert _issue(r, "activities", "Milestones") and _issue(r, "activities", "no duration")
+        assert _issue(r, "links", "left-out")
+        assert not _issue(r, "links", "converted")
+
+    def test_started_work_is_flagged_in_a_planning_conversion(self, tmp_path):
+        tasks = [_task("1", "A", 10, status="TK_Complete", remain=0),
+                 _task("2", "B", 10, status="TK_Active", remain=4), _task("3", "C", 10)]
+        planned = convert_xer(_export(tmp_path, tasks))
+        assert [_tasks(planned)[k]["duration"] for k in "ABC"] == [10, 10, 10]
+        assert _issue(planned, "status", "duration_basis='remaining'")
+
+    def test_other_calendars_are_reported(self, tmp_path):
+        r = convert_xer(_export(tmp_path, [_task("1", "A", 10, clndr="2"), _task("2", "B", 5)]))
+        assert r.plan["outage"]["working_hours_per_day"] == 24
+        [issue] = _issue(r, "calendar")
+        assert issue.items == ["A"] and "Day shift (10 h/day)" in issue.message
+
+    def test_project_hours_per_day(self, tmp_path):
+        r = convert_xer(_export(tmp_path, [_task("1", "A", 10)], calendars=[["1", "5x8", "8"]]))
+        assert r.plan["outage"]["working_hours_per_day"] == 8
+
+    def test_duplicate_ids_are_an_error(self, tmp_path):
+        r = convert_xer(_export(tmp_path, [_task("1", "A", 4), _task("2", "A", 2)]))
+        assert not r.report.ok and _issue(r, "activities", "Duplicate")
+
+    def test_outage_section(self, tmp_path):
+        r = convert_xer(_export(tmp_path, [_task("1", "A", 4)]))
+        assert r.plan["outage"] == {"outage_id": "OUT-1", "start_date": "2025-04-07",
+                                    "target_end_date": "2025-04-20", "working_hours_per_day": 24}
+
+
+# ---------------------------------------------------------------------------
+# Re-plan from a mid-outage export
+# ---------------------------------------------------------------------------
+
+class TestReplan:
+    """Day 3: A finished, B in progress with 4 h left, C waits for B, D for A."""
+
+    TASKS = [_task("1", "A", 48, status="TK_Complete", remain=0),
+             _task("2", "B", 30, status="TK_Active", remain=4), _task("3", "C", 10),
+             _task("4", "D", 6, cstr=("CS_MSOA", "2025-04-10 06:00"))]
+    LINKS = [("1", "2", "PR_FS", "0"), ("2", "3", "PR_FS", "0"), ("1", "4", "PR_FS", "0")]
+
+    def _replan(self, tmp_path, **kw):
+        return convert_xer(_export(tmp_path, self.TASKS, self.LINKS, data_date="2025-04-09 14:00"),
+                           duration_basis="remaining", **kw)
+
+    def test_starts_at_the_data_date_without_finished_work(self, tmp_path):
+        r = self._replan(tmp_path)
+        t = _tasks(r)
+        assert r.plan["outage"]["start_date"] == "2025-04-09"
+        assert "A" not in t
+        assert t["B"]["duration"] == 4 and t["B"]["successors"] == ["C"]
+        assert t["START"]["successors"] == ["B", "D"]
+        assert t["START"]["window_earliest_start_hours"] == 14
+        assert r.report.counts["links_satisfied"] == 2
+        assert _issue(r, "status", "Finished activities left out")[0].items == ["A"]
+        assert _issue(r, "status", "Re-plan from the P6 data date 2025-04-09 14:00")
+
+    def test_constraints_are_measured_from_the_data_date(self, tmp_path):
+        assert _tasks(self._replan(tmp_path))["D"]["window_earliest_start_hours"] == 30
+
+    def test_without_start_end_every_source_waits_for_the_data_date(self, tmp_path):
+        t = _tasks(self._replan(tmp_path, add_start_end=False))
+        assert t["B"]["window_earliest_start_hours"] == 14
+        assert t["D"]["window_earliest_start_hours"] == 30         # its own constraint is later
+        assert "window_earliest_start_hours" not in t["C"]
+
+    def test_out_of_sequence_progress_is_reported(self, tmp_path):
+        tasks = [_task("1", "A", 8), _task("2", "B", 8, status="TK_Active", remain=2),
+                 _task("3", "C", 8, status="TK_Complete", remain=0)]
+        r = convert_xer(_export(tmp_path, tasks, [("1", "2", "PR_FS", "0"), ("1", "3", "PR_FS", "0")],
+                                data_date="2025-04-08 00:00"), duration_basis="remaining")
+        assert _issue(r, "links", "Out-of-sequence")[0].items == ["A->B", "A->C"]
+        assert _tasks(r)["A"]["successors"] == ["B"]
+
+    def test_data_date_before_the_outage_start(self, tmp_path):
+        tasks = [_task("1", "A", 8), _task("2", "B", 4)]
+        r = convert_xer(_export(tmp_path, tasks, [("1", "2", "PR_FS", "0")], data_date="2025-03-28 16:00"),
+                        duration_basis="remaining")
+        assert r.plan["outage"]["start_date"] == "2025-04-07"
+        assert "window_earliest_start_hours" not in _tasks(r)["START"]
+
+    def test_needs_the_data_date(self, tmp_path):
+        with pytest.raises(ConversionError, match="data date"):
+            convert_xer(_export(tmp_path, self.TASKS, self.LINKS), duration_basis="remaining")
+
+    def test_supplement_start_date_is_ignored(self, tmp_path):
+        r = self._replan(tmp_path, supplement={"outage": {"start_date": "2025-04-01"}})
+        assert r.plan["outage"]["start_date"] == "2025-04-09"
+        assert _issue(r, "supplement", "start_date ignored")
+
+
+# ---------------------------------------------------------------------------
+# Constraints
+# ---------------------------------------------------------------------------
+
+class TestConstraints:
+    @pytest.mark.parametrize("ctype,date,field,hours,noted", [
+        ("CS_MSOA", "2025-04-08 06:00", "window_earliest_start_hours", 30, False),
+        ("MSOA", "2025-04-08 06:00", "window_earliest_start_hours", 30, False),
+        ("CS_MSO", "2025-04-08 06:00", "window_earliest_start_hours", 30, True),
+        ("CS_MANDSTART", "2025-04-08 06:00", "window_earliest_start_hours", 30, True),
+        ("CS_MEOB", "2025-04-09 00:00", "window_latest_finish_hours", 48, False),
+        ("CS_MEO", "2025-04-09 00:00", "window_latest_finish_hours", 48, True),
+        ("CS_MSOB", "2025-04-08 00:00", "window_latest_finish_hours", 34, True),
+        ("CS_MEOA", "2025-04-09 00:00", "window_earliest_start_hours", 38, True),
+    ])
+    def test_constraint_types(self, tmp_path, ctype, date, field, hours, noted):
+        r = convert_xer(_export(tmp_path, [_task("1", "A", 10, cstr=(ctype, date))]))
+        assert _tasks(r)["A"][field] == hours
+        assert bool(_issue(r, "constraints")) is noted
+
+    def test_primary_and_secondary(self, tmp_path):
+        r = convert_xer(_export(tmp_path, [_task("1", "A", 10, cstr=("CS_MSOA", "2025-04-08 00:00"),
+                                                 cstr2=("CS_MEOB", "2025-04-10 00:00"))]))
+        a = _tasks(r)["A"]
+        assert (a["window_earliest_start_hours"], a["window_latest_finish_hours"]) == (24, 72)
+
+    @pytest.mark.parametrize("ctype,date,note", [
+        ("CS_ALAP", "", "As late as possible"),
+        ("CS_MSOA", "2025-04-01 00:00", "before the outage start"),
+        ("CS_XYZ", "2025-04-08 00:00", "Unknown constraint"),
+        ("CS_MSOA", "", "without a date"),
+    ])
+    def test_ignored_constraints(self, tmp_path, ctype, date, note):
+        r = convert_xer(_export(tmp_path, [_task("1", "A", 10, cstr=(ctype, date))]))
+        a = _tasks(r)["A"]
+        assert "window_earliest_start_hours" not in a and "window_latest_finish_hours" not in a
+        assert _issue(r, "constraints", note)
+
+
+# ---------------------------------------------------------------------------
+# Resources
+# ---------------------------------------------------------------------------
+
+RSRC = [["61", "MECH", "Mechanics", "RT_Labor"], ["62", "CRANE", "Polar crane", "RT_Equip"],
+        ["63", "SUIT", "Protective suits", "RT_Mat"], ["64", "TRUCK", "Truck", "RT_Other"]]
+
+
+class TestResources:
+    def test_crews_equipment_and_materials(self, tmp_path):
+        r = convert_xer(_export(
+            tmp_path, [_task("1", "A", 10)], rsrc=RSRC,
+            rates=[["61", "4", "2024-01-01 00:00"], ["61", "8", "2025-04-10 00:00"],
+                   ["61", "0", "2025-04-15 00:00"], ["62", "1", "2025-04-07 00:00"]],
+            assign=[["1", "61", "2", "20"], ["1", "62", "1", "10"], ["1", "63", "", "6"]]),
+            supplement={"consumables": [{"item_id": "SUIT", "description": "Suits", "total_quantity": 10}]})
+        a = _tasks(r)["A"]
+        assert a["required_resources"] == [{"skill_type": "MECH", "crew_count": 2}]
+        assert a["required_equipment"] == [{"equipment_id": "CRANE", "quantity_needed": 1}]
+        assert a["required_consumables"] == [{"item_id": "SUIT", "quantity_needed": 6}]
+        mech = r.plan["resources"][0]
+        assert mech == {"skill_type": "MECH", "resource_type": "renewable", "availability_periods": [
+            {"start_date": "2025-04-07T00:00:00", "end_date": "2025-04-10T00:00:00", "available_count": 4},
+            {"start_date": "2025-04-10T00:00:00", "end_date": "2025-04-15T00:00:00", "available_count": 8}]}
+        crane = r.plan["equipment"][0]
+        assert crane["description"] == "Polar crane"
+        assert crane["availability_periods"][0]["end_date"] == "2025-04-20T23:59:59"
+        assert r.report.ok
+
+    def test_workers_from_total_units_when_per_hour_is_missing(self, tmp_path):
+        r = convert_xer(_export(tmp_path, [_task("1", "A", 10)], rsrc=RSRC[:1],
+                                rates=[["61", "4", "2025-04-07 00:00"]], assign=[["1", "61", "", "30"]]))
+        assert _tasks(r)["A"]["required_resources"] == [{"skill_type": "MECH", "crew_count": 3}]
+
+    def test_rounding_and_merging(self, tmp_path):
+        r = convert_xer(_export(tmp_path, [_task("1", "A", 10)], rsrc=RSRC[:1],
+                                rates=[["61", "4.5", "2025-04-07 00:00"]],
+                                assign=[["1", "61", "1.6", ""], ["1", "61", "1", ""]]))
+        assert _tasks(r)["A"]["required_resources"] == [{"skill_type": "MECH", "crew_count": 3}]
+        assert _issue(r, "resources", "rounded to whole workers")
+        assert _issue(r, "resources", "added up")
+        assert _issue(r, "resources", "limits rounded")
+
+    def test_no_limit_in_p6(self, tmp_path):
+        r = convert_xer(_export(tmp_path, [_task("1", "A", 10), _task("2", "B", 5)], rsrc=RSRC[:1],
+                                assign=[["1", "61", "2", ""], ["2", "61", "3", ""]]))
+        assert r.plan["resources"][0]["availability_periods"][0]["available_count"] == 5
+        assert _issue(r, "resources", "No limit in P6")
+
+    def test_zero_limit_in_p6(self, tmp_path):
+        r = convert_xer(_export(tmp_path, [_task("1", "A", 10)], rsrc=RSRC[:1],
+                                rates=[["61", "0", "2025-04-01 00:00"]], assign=[["1", "61", "2", ""]]))
+        assert r.plan["resources"][0]["availability_periods"][0]["available_count"] == 0
+        assert _issue(r, "resources", "limit is zero")
+
+    def test_unmapped_resource_type(self, tmp_path):
+        r = convert_xer(_export(tmp_path, [_task("1", "A", 10)], rsrc=RSRC,
+                                assign=[["1", "64", "1", ""]]))
+        assert _issue(r, "resources", "type the mapping does not cover")
+        assert _tasks(r)["A"]["required_equipment"] == []
+
+    def test_unknown_resource_is_an_error(self, tmp_path):
+        r = convert_xer(_export(tmp_path, [_task("1", "A", 10)], rsrc=RSRC[:1],
+                                assign=[["1", "99", "1", ""]]))
+        assert not r.report.ok
+
+    def test_role_assignments_become_crews(self, tmp_path):
+        roles = {"ROLES": (["role_id", "role_short_name", "role_name"], [["81", "PIPEFITTER", "Pipefitter"]]),
+                 "ROLELIMIT": (["role_limit_id", "role_id", "max_qty_per_hr", "start_date"],
+                               [["1", "81", "5", "2025-04-01 00:00"], ["2", "81", "3", "2025-04-12 00:00"]])}
+        r = convert_xer(_export(tmp_path, [_task("1", "A", 10)], rsrc=RSRC[:1], extra=roles,
+                                assign=[["1", "", "2", "", "81"], ["1", "61", "1", "", "81"]]))
+        assert _tasks(r)["A"]["required_resources"] == [{"skill_type": "PIPEFITTER", "crew_count": 2},
+                                                        {"skill_type": "MECH", "crew_count": 1}]
+        fitter = next(c for c in r.plan["resources"] if c["skill_type"] == "PIPEFITTER")
+        assert [p["available_count"] for p in fitter["availability_periods"]] == [5, 3]
+        assert _issue(r, "resources", "made to a role")[0].items == ["A:PIPEFITTER"]
+
+    def test_role_limits_from_rolerate(self, tmp_path):
+        roles = {"ROLES": (["role_id", "role_short_name"], [["81", "FITTER"]]),
+                 "ROLERATE": (["role_rate_id", "role_id", "max_qty_per_hr", "start_date"],
+                              [["1", "81", "4", "2025-04-07 00:00"]])}
+        r = convert_xer(_export(tmp_path, [_task("1", "A", 10)], extra=roles,
+                                assign=[["1", "", "2", "", "81"]]))
+        assert r.plan["resources"][0]["availability_periods"][0]["available_count"] == 4
+
+    def test_role_and_resource_with_one_name_are_one_crew(self, tmp_path):
+        roles = {"ROLES": (["role_id", "role_short_name"], [["81", "MECH"]])}
+        r = convert_xer(_export(tmp_path, [_task("1", "A", 10), _task("2", "B", 4)], rsrc=RSRC[:1],
+                                extra=roles, rates=[["61", "4", "2025-04-07 00:00"]],
+                                assign=[["1", "61", "2"], ["2", "", "1", "", "81"]]))
+        assert [c["skill_type"] for c in r.plan["resources"]] == ["MECH"]
+        assert _issue(r, "resources", "share a short name")
+
+    def test_assignment_without_resource_or_role(self, tmp_path):
+        r = convert_xer(_export(tmp_path, [_task("1", "A", 10)], assign=[["1", "", "2"]]))
+        assert not r.report.ok and _issue(r, "resources", "not in the export")
+
+    def test_supplement_fields_are_merged(self, tmp_path):
+        r = convert_xer(_export(tmp_path, [_task("1", "A", 10)], rsrc=RSRC[:1],
+                                rates=[["61", "4", "2025-04-07 00:00"]], assign=[["1", "61", "2", ""]]),
+                        supplement={"resources": {"MECH": {"resource_type": "consumable",
+                                                           "dose_budget_per_worker_mrem": 300},
+                                                  "WELD": {"resource_type": "renewable"}}})
+        mech = r.plan["resources"][0]
+        assert (mech["resource_type"], mech["dose_budget_per_worker_mrem"]) == ("consumable", 300)
+        assert _issue(r, "supplement", "not used")
+
+
+# ---------------------------------------------------------------------------
+# Site mapping: activity codes, UDFs, WBS groups
+# ---------------------------------------------------------------------------
+
+CODE_TABLES = {
+    "ACTVTYPE": (["actv_code_type_id", "actv_code_type"], [["1", "Location"], ["2", "Hold"]]),
+    "ACTVCODE": (["actv_code_id", "actv_code_type_id", "short_name"],
+                 [["11", "1", "CAVITY"], ["21", "2", "qa"], ["22", "2", "Witness"]]),
+    "TASKACTV": (["task_id", "actv_code_type_id", "actv_code_id"],
+                 [["1", "1", "11"], ["1", "2", "21"], ["2", "2", "22"]]),
+    "UDFTYPE": (["udf_type_id", "table_name", "udf_type_label", "logical_data_type"],
+                [["1", "TASK", "Dose", "FT_FLOAT_2_DECIMALS"], ["2", "TASK", "Systems", "FT_TEXT"],
+                 ["3", "TASK", "Zones", "FT_TEXT"], ["4", "TASK", "Windows", "FT_TEXT"]]),
+    "UDFVALUE": (["udf_type_id", "fk_id", "udf_number", "udf_text"],
+                 [["1", "1", "2.5", ""], ["2", "1", "", "ECCS_A=OOS; RHR=OOS"],
+                  ["3", "1", "", "CAVITY, POOL"],
+                  ["4", "1", "", "10-20; 30-40"], ["2", "2", "", "ECCS_A OOS"]]),
+}
+MAPPING = {"activity_codes": {"location_id": "Location", "hold_point_type": "Hold"},
+           "task_udfs": {"dose_rate_mrem_per_hour": "Dose", "required_system_states": "Systems",
+                         "zone_ids": "Zones", "time_windows": "Windows"}}
+_ALWAYS = [{"start_date": "2025-04-07T00:00:00", "end_date": "2025-04-24T23:59:59",
+            "max_concurrent_tasks": 1}]
+SUPPLEMENT = {"locations": [{"location_id": "CAVITY", "description": "Reactor cavity",
+                             "availability_periods": _ALWAYS},
+                            {"location_id": "POOL", "description": "Spent fuel pool",
+                             "availability_periods": _ALWAYS}],
+              "plant_systems": [{"system_id": "ECCS_A", "description": "ECCS train A",
+                                 "valid_states": ["OOS", "OPERATIONAL"]},
+                                {"system_id": "RHR", "description": "Residual heat removal",
+                                 "valid_states": ["OOS"]}]}
+
+
+class TestSiteMapping:
+    def _convert(self, tmp_path, mapping=MAPPING, supplement=SUPPLEMENT):
+        return convert_xer(_export(tmp_path, [_task("1", "A", 10, wbs="12"), _task("2", "B", 5, wbs="11"),
+                                              _task("3", "C", 5)], extra=CODE_TABLES),
+                           mapping, supplement)
+
+    def test_hold_point_from_a_udf(self, tmp_path):
+        extra = {"UDFTYPE": (["udf_type_id", "table_name", "udf_type_label"], [["5", "TASK", "HP"]]),
+                 "UDFVALUE": (["udf_type_id", "fk_id", "udf_text"], [["5", "1", "nrc"]])}
+        r = convert_xer(_export(tmp_path, [_task("1", "A", 10)], extra=extra),
+                        {"task_udfs": {"hold_point_type": "HP"}})
+        a = _tasks(r)["A"]
+        assert (a["is_hold_point"], a["hold_point_type"]) == (True, "NRC")
+
+    def test_blank_wbs_names_give_no_group(self, tmp_path):
+        extra = {"PROJWBS": (["wbs_id", "proj_id", "parent_wbs_id", "proj_node_flag", "wbs_short_name"],
+                             [["10", "100", "", "Y", "ROOT"], ["11", "100", "10", "N", ""]])}
+        r = convert_xer(_export(tmp_path, [_task("1", "A", 10, wbs="11")], extra=extra),
+                        {"wbs_group": {"source": "wbs", "level": 1}})
+        assert "wbs_group" not in _tasks(r)["A"]
+
+    def test_codes_and_udfs(self, tmp_path):
+        r = self._convert(tmp_path)
+        a, b = _tasks(r)["A"], _tasks(r)["B"]
+        assert (a["location_id"], a["is_hold_point"], a["hold_point_type"]) == ("CAVITY", True, "QA")
+        assert a["dose_rate_mrem_per_hour"] == 2.5
+        assert a["zone_ids"] == ["CAVITY", "POOL"]
+        assert a["required_system_states"] == [{"system_id": "ECCS_A", "required_state": "OOS"},
+                                               {"system_id": "RHR", "required_state": "OOS"}]
+        assert a["time_windows"] == [{"earliest": 10, "latest": 20}, {"earliest": 30, "latest": 40}]
+        assert b["is_hold_point"] is False
+        assert "required_system_states" not in b
+
+    def test_bad_values_are_errors(self, tmp_path):
+        r = self._convert(tmp_path)
+        assert not r.report.ok
+        assert [i.items for i in _issue(r, "mapping", "Hold-point")] == [["B=Witness"]]
+        assert _issue(r, "mapping", "could not be read")[0].items == ["B:Systems: expected SYSTEM=STATE, "
+                                                                      "got 'ECCS_A OOS'"]
+
+    def test_wbs_groups_only_when_asked(self, tmp_path):
+        assert "wbs_group" not in _tasks(self._convert(tmp_path))["A"]
+        r = self._convert(tmp_path, {**MAPPING, "wbs_group": {"source": "wbs", "level": 1}})
+        t = _tasks(r)
+        assert (t["A"]["wbs_group"], t["B"]["wbs_group"]) == ("PKG_A", "PKG_A")
+        assert "wbs_group" not in t["C"]
+        r2 = self._convert(tmp_path, {**MAPPING, "wbs_group": {"source": "wbs", "level": 2}})
+        assert _tasks(r2)["A"]["wbs_group"] == "PKG_A_SUB" and "wbs_group" not in _tasks(r2)["B"]
+
+    def test_missing_definitions_are_errors(self, tmp_path):
+        r = self._convert(tmp_path, supplement={"plant_systems": [{"system_id": "ECCS_A",
+                                                                   "description": "ECCS train A",
+                                                                   "valid_states": ["OPERATIONAL"]}]})
+        messages = {i.message for i in r.report.errors}
+        assert "Work locations not defined in the supplement." in messages
+        assert "Plant systems not defined in the supplement." in messages
+        assert "System states not listed for that system." in messages
+
+    def test_mapping_names_missing_from_the_export(self, tmp_path):
+        r = convert_xer(_export(tmp_path, [_task("1", "A", 10)]),
+                        {"activity_codes": {"location_id": "Area"}, "task_udfs": {"zone_ids": "Z"}})
+        assert len(_issue(r, "mapping", "not in the export")) == 2
+
+    @pytest.mark.parametrize("mapping,match", [
+        ({"activity_codes": {"duration": "X"}}, "cannot fill"),
+        ({"task_udfs": {"successors": "X"}}, "cannot fill"),
+        ({"activity_codes": {"location_id": "X"}, "task_udfs": {"location_id": "Y"}}, "both"),
+        ({"wbs_group": {"source": "wbs", "level": 0}}, "level"),
+        ({"wbs_group": {"source": "code"}}, "source"),
+        ({"resource_types": {"RT_Labor": "people"}}, "resource_types"),
+        ({"surprise": 1}, "unknown mapping keys"),
+    ])
+    def test_invalid_mappings(self, mapping, match):
+        with pytest.raises(ValueError, match=match):
+            SiteMapping.from_dict(mapping)
+
+
+# ---------------------------------------------------------------------------
+# Supplement, file handling, command line
+# ---------------------------------------------------------------------------
+
+class TestSupplementAndFiles:
+    def test_task_overrides(self, tmp_path):
+        r = convert_xer(_export(tmp_path, [_task("1", "A", 10)]),
+                        supplement={"task_overrides": {"A": {"blocks_tasks": ["END"]}, "NOPE": {}}})
+        assert _tasks(r)["A"]["blocks_tasks"] == ["END"]
+        assert _issue(r, "supplement", "not in the export")[0].items == ["NOPE"]
+
+    def test_supplement_outage_dates_set_the_origin(self, tmp_path):
+        r = convert_xer(_export(tmp_path, [_task("1", "A", 10, cstr=("CS_MSOA", "2025-04-08 06:00"))]),
+                        supplement={"outage": {"start_date": "2025-04-08", "target_end_date": "2025-04-30",
+                                               "working_hours_per_day": 20}})
+        assert r.plan["outage"] == {"outage_id": "OUT-1", "start_date": "2025-04-08",
+                                    "target_end_date": "2025-04-30", "working_hours_per_day": 20}
+        assert _tasks(r)["A"]["window_earliest_start_hours"] == 6
+
+    def test_unknown_blocked_activities_are_errors(self, tmp_path):
+        r = convert_xer(_export(tmp_path, [_task("1", "A", 10)]),
+                        supplement={"task_overrides": {"A": {"blocks_tasks": ["NOPE"]}}})
+        assert _issue(r, "references", "blocking unknown")[0].items == ["A->NOPE"]
+
+    def test_schema_check(self, tmp_path):
+        schema = tmp_path / "schema.json"
+        schema.write_text(json.dumps({"type": "object", "properties": {"outage": {
+            "type": "object", "properties": {"working_hours_per_day": {"maximum": 12}}}}}))
+        r = convert_xer(_export(tmp_path, [_task("1", "A", 10)]), schema=schema)
+        assert _issue(r, "schema")[0].items == ["outage/working_hours_per_day: 24 is greater than "
+                                                "the maximum of 12"]
+        ok = tmp_path / "ok.json"
+        ok.write_text(json.dumps({"type": "object"}))
+        assert convert_xer(_export(tmp_path, [_task("1", "A", 10)]), schema=ok).report.ok
+
+    def test_unknown_supplement_keys(self, tmp_path):
+        with pytest.raises(ValueError, match="unknown supplement keys"):
+            convert_xer(_export(tmp_path, [_task("1", "A", 10)]), supplement={"crews": []})
+
+    def test_encodings(self, tmp_path):
+        tasks = [_task("1", "A", 10)]
+        tasks[0][7] = "Valve — packing"
+        for enc in ("utf-8", "cp1252", "utf-8-sig"):
+            r = convert_xer(_export(tmp_path, tasks, encoding=enc, name=f"{enc}.xer"))
+            assert r.report.encoding == enc
+            assert _tasks(r)["A"]["description"] == "Valve — packing"
+
+    def test_not_an_export(self, tmp_path):
+        r = convert_xer(_export(tmp_path, [_task("1", "A", 10)], header=False))
+        assert _issue(r, "file", "ERMHDR")
+        with pytest.raises(ConversionError, match="no TASK table"):
+            convert_xer(_write(tmp_path, {"PROJECT": (["proj_id"], [["1"]])}, name="empty.xer"))
+        with pytest.raises(ConversionError, match="no such file"):
+            convert_xer(tmp_path / "missing.xer")
+
+    @pytest.mark.parametrize("kwargs", [{"non_fs_links": "keep"}, {"duration_basis": "actual"},
+                                        {"milestone_hours": 0}])
+    def test_bad_options(self, tmp_path, kwargs):
+        with pytest.raises(ValueError):
+            convert_xer(_export(tmp_path, [_task("1", "A", 10)]), **kwargs)
+
+    def test_command_line(self, tmp_path, capsys):
+        out, rep = tmp_path / "plan.json", tmp_path / "report.json"
+        code = main([str(fixture.XER_PATH), "--mapping", str(fixture.MAPPING_PATH),
+                     "--supplement", str(fixture.SUPPLEMENT_PATH), "--project", "UNIT2_RFO_SPRING",
+                     "-o", str(out), "--report", str(rep)])
+        assert code == 0
+        assert len(json.loads(out.read_text(encoding="utf-8"))["tasks"]) == 68
+        assert json.loads(rep.read_text(encoding="utf-8"))["ok"] is True
+        assert "68 activities" in capsys.readouterr().err
+
+    def test_command_line_can_skip_the_schema_check(self, tmp_path):
+        bad = tmp_path / "bad.json"
+        bad.write_text(json.dumps({"locations": [{"location_id": "CAVITY"}]}), encoding="utf-8")
+        xer = _export(tmp_path, [_task("1", "A", 10)])
+        assert main([str(xer), "--supplement", str(bad), "-o", str(tmp_path / "p.json")]) == 1
+        assert main([str(xer), "--supplement", str(bad), "--no-validate",
+                     "-o", str(tmp_path / "p.json")]) == 0
+
+    def test_command_line_exit_codes(self, tmp_path, capsys):
+        loop = _export(tmp_path, _chain(("A", 4), ("B", 2)),
+                       [("1", "2", "PR_FS", "0"), ("2", "1", "PR_FS", "0")])
+        assert main([str(loop), "-o", str(tmp_path / "p.json")]) == 1
+        assert main([str(fixture.XER_PATH)]) == 2
+        assert "several projects" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------------
+# LOGOS side: the bundled schema, the XER reader, and scheduling the result
+# ---------------------------------------------------------------------------
+
+
+class TestValidation:
+    def test_checked_against_the_bundled_schema_by_default(self, npp):
+        assert npp.report.counts.get("schema_checked") == 1
+
+    def test_violations_are_errors(self, tmp_path):
+        bad = {"locations": [{"location_id": "CAVITY"}]}          # no description or periods
+        r = convert_xer(_export(tmp_path, [_task("1", "A", 10)]), supplement=bad)
+        assert not r.report.ok
+        assert any(item.startswith("locations/0:") for item in _issue(r, "schema")[0].items)
+
+    def test_can_be_switched_off(self, tmp_path):
+        bad = {"locations": [{"location_id": "CAVITY"}]}
+        r = convert_xer(_export(tmp_path, [_task("1", "A", 10)]), supplement=bad, validate=False)
+        assert r.report.ok and "schema_checked" not in r.report.counts
+
+
+class TestReader:
+    def test_tables_fields_and_blank_cells(self, tmp_path):
+        path = tmp_path / "x.xer"
+        path.write_bytes("\ufeffERMHDR\t19.12\r\n%T\tTASK\r\n%F\tTASK_ID\tTask_Name\tExtra\r\n"
+                         "%R\t1\tPump \u2014 seal\t\r\n%R\t2\tShort row\r\n\r\n"
+                         "%T\tPROJECT\r\n%F\tproj_id\r\n%R\t9\r\n%E\r\n".encode("utf-8"))
+        tables = read_xer(path, "utf-8-sig")
+        assert tables["task"] == [{"task_id": "1", "task_name": "Pump \u2014 seal", "extra": None},
+                                  {"task_id": "2", "task_name": "Short row", "extra": None}]
+        assert tables["project"] == [{"proj_id": "9"}]
+
+    def test_the_demo_export(self):
+        tables = read_xer(fixture.XER_PATH, "cp1252")
+        assert len(tables["projwbs"]) > 1 and len(tables["taskpred"]) > 89
+        assert "Unit 1 breaker alignment \u2014 placeholder" in {r["task_name"] for r in tables["task"]}
+
+
+def _schedule(plan, tmp_path, name):
+    path = tmp_path / name
+    path.write_text(json.dumps(plan), encoding="utf-8")
+    logging.disable(logging.WARNING)
+    try:
+        pert = Pert.from_json_file(str(path), schema_path=SCHEMA_PATH)
+        pert.generateInfo()
+        out = pert.calculateScheduleWithResources()
+    finally:
+        logging.disable(logging.NOTSET)
+    return out
+
+
+def _early_dates(plan):
+    """Forward pass (finish-to-start, lags, earliest-start windows): {task_id: (ES, EF)}."""
+    tasks = {t["task_id"]: t for t in plan["tasks"]}
+    preds = {tid: [] for tid in tasks}
+    for t in plan["tasks"]:
+        for s in t["successors"]:
+            succ, lag = (s, 0.0) if isinstance(s, str) else (s["task_id"], s.get("lag_hours", 0.0))
+            preds[succ].append((t["task_id"], lag))
+    dates = {}
+
+    def visit(tid):
+        if tid not in dates:
+            es = max([tasks[tid].get("window_earliest_start_hours") or 0.0]
+                     + [visit(p)[1] + lag for p, lag in preds[tid]])
+            dates[tid] = (es, es + tasks[tid]["duration"])
+        return dates[tid]
+
+    for tid in tasks:
+        visit(tid)
+    return dates
+
+
+class TestSchedulesLikeTheOriginal:
+    """The converted plan gives LOGOS exactly what the original gives it."""
+
+    def test_same_finish_with_and_without_crews(self, npp, tmp_path):
+        original = json.loads(fixture.PLAN_PATH.read_text(encoding="utf-8"))
+        a = _schedule(original, tmp_path, "original.json")
+        b = _schedule(npp.plan, tmp_path, "converted.json")
+        keys = ("cpm_duration", "scheduled_duration", "n_completed")
+        assert {k: b[k] for k in keys} == {k: a[k] for k in keys}
+        assert a["cpm_duration"] == pytest.approx(238.0)
+        assert a["scheduled_duration"] == pytest.approx(319.0)
+        assert a["n_completed"] == a["n_activities"] == 68
+
+    def test_mid_outage_export_replans_to_the_same_finish(self, tmp_path):
+        """Day-3 export: work done to plan, re-planned from the data date, still ends at 238 h."""
+        original = json.loads(fixture.PLAN_PATH.read_text(encoding="utf-8"))
+        dates, data_hours = _early_dates(original), 60.0
+        assert dates["END"][1] == pytest.approx(238.0)
+        origin = fixture.datetime.strptime(original["outage"]["start_date"], "%Y-%m-%d")
+        stamp = lambda h: (origin + fixture.timedelta(hours=h)).strftime("%Y-%m-%d %H:%M")
+
+        lines = fixture.XER_PATH.read_bytes().decode("cp1252").split("\r\n")
+        table, fields, out, done, active = None, [], [], 0, 0
+        for line in lines:
+            parts = line.split("\t")
+            if parts[0] == "%T":
+                table = parts[1]
+            elif parts[0] == "%F":
+                fields = parts[1:]
+            elif parts[0] == "%R" and table == "PROJECT" and parts[1 + fields.index("proj_id")] == "1001":
+                parts[1 + fields.index("last_recalc_date")] = stamp(data_hours)
+            elif parts[0] == "%R" and table == "TASK":
+                col = {f: 1 + i for i, f in enumerate(fields)}
+                code = parts[col["task_code"]]
+                if code in dates and parts[col["proj_id"]] == "1001":
+                    es, ef = dates[code]
+                    if ef <= data_hours:
+                        parts[col["status_code"]], parts[col["remain_drtn_hr_cnt"]] = "TK_Complete", "0"
+                        parts[col["act_start_date"]], parts[col["act_end_date"]] = stamp(es), stamp(ef)
+                        done += 1
+                    elif es < data_hours:
+                        parts[col["status_code"]] = "TK_Active"
+                        parts[col["remain_drtn_hr_cnt"]] = f"{ef - data_hours:g}"
+                        parts[col["act_start_date"]] = stamp(es)
+                        active += 1
+            out.append("\t".join(parts))
+        export = tmp_path / "day3.xer"
+        export.write_bytes("\r\n".join(out).encode("cp1252"))
+        assert done > 5 and active > 2
+
+        r = convert_xer(export, fixture.MAPPING_PATH, fixture.SUPPLEMENT_PATH,
+                        project="UNIT2_RFO_SPRING", duration_basis="remaining")
+        assert r.report.ok, r.report.summary()
+        assert r.report.counts.get("schema_checked") == 1
+        # The plan's start is a date, so a 12:00 data date gives a plan from 00:00 that day;
+        # the re-planned work starts no earlier than the data date within it.
+        new_start = fixture.datetime.strptime(r.plan["outage"]["start_date"], "%Y-%m-%d")
+        assert new_start.strftime("%Y-%m-%d") == stamp(data_hours)[:10]
+        day_offset = (new_start - origin).total_seconds() / 3600.0
+        finished = {c for c, (es, ef) in dates.items() if ef <= data_hours}
+        ids = {t["task_id"] for t in r.plan["tasks"]}
+        assert "START" in finished and "START" in ids              # a fresh start for the re-plan
+        assert ids == set(dates) - finished | {"START"}
+        finish = day_offset + _schedule(r.plan, tmp_path, "day3.json")["cpm_duration"]
+        assert finish == pytest.approx(238.0, abs=0.01)             # + the new START's 0.001 h

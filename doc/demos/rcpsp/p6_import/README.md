@@ -1,0 +1,102 @@
+# Importing a Primavera P6 schedule
+
+`src/CPM/p6_to_prism.py` turns a P6 XER export into a PRISM outage plan
+(`src/CPM/outage_schema.json`). It also writes a report of everything it
+approximated, left out or could not resolve. No P6 software or XER library is
+needed.
+
+```bash
+cd src
+python -m CPM.p6_to_prism export.xer \
+    --mapping site_mapping.json --supplement plant_supplement.json \
+    --out plan.json --report report.json
+```
+
+```python
+from CPM.p6_to_prism import convert_xer
+
+result = convert_xer("export.xer", mapping="site_mapping.json",
+                     supplement="plant_supplement.json")
+print(result.report.summary())
+if result.report.ok:
+    plan = result.plan          # a dict in the outage_schema.json format
+```
+
+The exit code is 0 for a clean conversion, 1 when the report has errors (the
+plan is still written), and 2 when the file can't be converted at all.
+
+## What is converted
+
+- **Standard P6 content:**
+  - activities and their durations
+  - finish-to-start links with lags
+  - crews, equipment and materials, and their assignments (workers per hour
+    gives the crew size; an assignment to a role alone becomes a crew named
+    after the role)
+  - crew and equipment limits over time (`RSRCRATE`, `ROLELIMIT`)
+  - date constraints, which become time windows
+  - project dates and hours per day
+
+  Level-of-effort and WBS-summary activities are left out.
+- **Mid-outage exports** (`--duration-basis remaining`) become a re-plan from
+  the P6 data date. Finished work is left out, work in progress keeps its
+  remaining duration, and nothing starts before the data date.
+- **Schema check:** the plan is checked against `outage_schema.json` by
+  default, and every violation is a report error. `--no-validate` (or
+  `validate=False`) skips the check.
+- **The site mapping** (`--mapping`) says which activity codes and
+  user-defined fields hold plant fields that P6 has no standard place for:
+  work location, hold point, dose rate, zones, required system states,
+  mobilization lead and work windows. It also says whether WBS packages become
+  PRISM WBS groups. That's off by default, because a WBS group is a scheduling
+  rule.
+- **The plant supplement** (`--supplement`) holds what P6 doesn't:
+  - location limits
+  - plant systems and safety functions
+  - consumable stock
+  - crew dose budgets
+  - extras for individual activities, such as execution modes
+
+## Known limits
+
+Each one is reported when it applies.
+
+- LOGOS has only finish-to-start links with zero or positive lag.
+  Start-to-start, finish-to-finish and start-to-finish links become
+  finish-to-start by default, which can only make the plan longer.
+  `--non-fs-links drop` leaves them out; `error` refuses them. Negative lags
+  (leads) become zero.
+- Activities on calendars other than the project's are scheduled as if they
+  were on the project calendar.
+- Milestones get a small positive duration (0.001 h by default), because the
+  plan format needs one.
+- Not read yet: shift-based limits, resource calendars, expected-finish dates
+  and suspend/resume dates.
+
+## The round-trip fixture
+
+`make_npp_p6_export.py` writes the 68-activity outage demo
+(`../outage_demo/npp_outage.json`) as a P6 export that follows real P6
+conventions. It uses Windows-1252 and CRLF, real code values, plant fields in
+activity codes and UDFs, and a level-of-effort activity. A second project in
+the same file has a non-ASCII name.
+
+| File | Contents |
+|---|---|
+| `npp_outage_p6.xer` | the export |
+| `npp_p6_mapping.json` | where the export keeps plant fields |
+| `npp_p6_supplement.json` | plant data P6 doesn't hold |
+
+Converting the export with the mapping and supplement gives
+`npp_outage.json` back. The only loss is the free-text reason on crew and
+equipment limits, which P6 has no field for. The converted plan schedules
+exactly like the original: 238 h on the critical path and 319 h with crews and
+equipment. A mid-outage version of the export also re-plans to the same
+finish. Both checks are in `tests/unit_tests/CPM/test_p6_to_prism.py`.
+
+```bash
+python make_npp_p6_export.py           # rewrite the three files
+python make_npp_p6_export.py --check   # fail if they differ from a fresh run
+```
+
+All data here is synthetic.

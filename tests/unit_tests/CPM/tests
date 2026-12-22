@@ -109,6 +109,10 @@
     type  = 'RavenPython'
     input = 'run_cpm_pytests.py test_oracle_mutation.py'
   [../]
+  [./cpm_p6_to_prism]
+    type  = 'RavenPython'
+    input = 'run_cpm_pytests.py test_p6_to_prism.py'
+  [../]
   [./cpm_property_based]
     # Per-PR property tests: deterministic "ci" Hypothesis profile (fixed,
     # reproducible example sequence).  Deep randomized exploration lives in the
