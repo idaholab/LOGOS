@@ -1,0 +1,291 @@
+# Copyright 2020, Battelle Energy Alliance, LLC
+# ALL RIGHTS RESERVED
+"""
+Tests for CPM.dackar_adapter: the LOGOS implementation of DACKAR Stage E's
+schedule dependencies (loader, graph builder and resource-constrained engine).
+
+The contract tests check the request/response shape DACKAR's
+``dackar.outage.schedule_engine`` documents, without importing DACKAR.  The
+end-to-end test at the bottom runs DACKAR's real Stage E through the adapter
+and is skipped when DACKAR is not installed.
+"""
+import copy
+import json
+
+import pytest
+
+from conftest import REPO_ROOT
+from CPM.dackar_adapter import (
+    DEFAULT_SKILL_ALIASES,
+    ENGINE_NAME,
+    METHOD,
+    LogosScheduleAdapter,
+)
+from CPM.outage_data import OutageData
+from CPM.pert import Pert
+
+NPP_OUTAGE = REPO_ROOT / "doc" / "demos" / "rcpsp" / "outage_demo" / "npp_outage.json"
+
+# Keys DACKAR's schedule_engine.validate_response requires.
+RESPONSE_REQUIRED_KEYS = (
+    "engine", "method", "baseline_finish_hours", "planned_finish_hours",
+    "finish_hours", "emergent_criticality", "n_samples", "n_incomplete",
+)
+
+
+@pytest.fixture(scope="module")
+def plan_json():
+    with open(NPP_OUTAGE, encoding="utf-8") as f:
+        return json.load(f)
+
+
+@pytest.fixture()
+def adapter():
+    return LogosScheduleAdapter({"RF-22": NPP_OUTAGE})
+
+
+def _request(**over):
+    req = {
+        "outage_id": "RF-22",
+        "schedule_version": "working",
+        "emergent_task": {
+            "task_id": "EA::ACT-1",
+            "description": "RCP seal leak",
+            "planned_duration_hours": 20.0,
+            "duration_distribution": {"type": "three_point", "low": 10.0, "mid": 20.0,
+                                      "high": 40.0, "probabilities": [0.3, 0.4, 0.3],
+                                      "source": "historical_analogs", "n_observations": 5},
+            "required_resources": [{"skill_type": "MECH", "crew_count": 2}],
+            "location_id": None,
+        },
+        "insertion": {"after_task_id": "T11", "before_task_id": "END", "lead_hours": 0.0},
+        "n_samples": 40,
+        "seed": 5,
+    }
+    for key, value in over.items():
+        if isinstance(value, dict) and isinstance(req.get(key), dict):
+            req[key] = {**req[key], **value}
+        else:
+            req[key] = value
+    return req
+
+
+# ---------------------------------------------------------------------------
+# Loader and graph builder
+# ---------------------------------------------------------------------------
+
+class TestLoadAndBuild:
+
+    def test_path_source(self, adapter):
+        data = adapter.load("RF-22")
+        assert isinstance(data, OutageData)
+        assert data.outage_config["version_id"] == "RF-22::working"
+
+    def test_callable_alias(self, adapter):
+        assert adapter("RF-22", version="baseline").outage_config["version_id"] == "RF-22::baseline"
+
+    def test_dict_and_outagedata_sources_are_copied(self, plan_json):
+        od = OutageData.from_dict(copy.deepcopy(plan_json))
+        ad = LogosScheduleAdapter({"A": plan_json, "B": od})
+        a, b = ad.load("A"), ad.load("B")
+        assert len(a.tasks) == len(b.tasks) == len(plan_json["tasks"])
+        a.tasks.pop()
+        assert len(ad.load("A").tasks) == len(plan_json["tasks"])
+        assert b is not od
+
+    def test_version_specific_key_wins(self, plan_json):
+        short = copy.deepcopy(plan_json)
+        short["outage"]["outage_id"] = "SHORT"
+        ad = LogosScheduleAdapter({"RF-22": plan_json, ("RF-22", "baseline"): short})
+        assert ad.load("RF-22", "baseline").outage_id == "SHORT"
+        assert ad.load("RF-22", "working").outage_id == plan_json["outage"]["outage_id"]
+
+    def test_callable_plans(self):
+        seen = []
+        ad = LogosScheduleAdapter(lambda oid, ver: seen.append((oid, ver)) or NPP_OUTAGE)
+        ad.load("RF-22", "as_run")
+        assert seen == [("RF-22", "as_run")]
+
+    def test_existing_version_id_is_kept(self, plan_json):
+        data = copy.deepcopy(plan_json)
+        data["outage"]["version_id"] = "P6-UPDATE-7"
+        assert LogosScheduleAdapter({"X": data}).load("X").outage_config["version_id"] == "P6-UPDATE-7"
+
+    def test_unknown_outage_raises(self, adapter):
+        with pytest.raises(KeyError, match="no plan configured"):
+            adapter.load("RF-99")
+
+    def test_bad_plans_type_raises(self):
+        with pytest.raises(TypeError):
+            LogosScheduleAdapter(["not", "a", "mapping"])
+
+    def test_build_returns_a_pert_with_cpm_data(self, adapter):
+        pert = adapter.build(adapter.load("RF-22"))
+        assert isinstance(pert, Pert)
+        assert pert.getProjectDuration() == pytest.approx(238.0)
+        assert pert.startTime is not None
+        assert all(info.get("ef") is not None for info in pert.infoDict.values())
+
+
+# ---------------------------------------------------------------------------
+# Engine contract
+# ---------------------------------------------------------------------------
+
+class TestAssessInsertion:
+
+    def test_response_has_the_contract_keys(self, adapter):
+        resp = adapter.assess_insertion(_request())
+        assert set(RESPONSE_REQUIRED_KEYS) <= set(resp)
+        assert resp["engine"] == ENGINE_NAME and resp["method"] == METHOD
+        assert set(resp["finish_hours"]) == {"p50", "p80", "p90"}
+        json.dumps(resp)  # JSON-ready
+
+    def test_resource_constrained_baseline_exceeds_cpm(self, adapter):
+        resp = adapter.assess_insertion(_request())
+        # npp_outage: 238 h unconstrained, 319 h with crews and equipment.
+        assert resp["baseline_finish_hours"] == pytest.approx(319.0)
+
+    def test_critical_job_moves_the_finish(self, adapter):
+        resp = adapter.assess_insertion(_request())
+        f = resp["finish_hours"]
+        assert f["p50"] > resp["baseline_finish_hours"]
+        assert f["p50"] <= f["p80"] <= f["p90"]
+        assert resp["emergent_criticality"] == pytest.approx(1.0)
+        assert resp["n_samples"] == 40 and resp["n_incomplete"] == 0
+        assert resp["probability_of_meeting_baseline"] == pytest.approx(0.0)
+
+    def test_seed_reproduces(self, adapter):
+        a = adapter.assess_insertion(_request())
+        b = LogosScheduleAdapter({"RF-22": NPP_OUTAGE}).assess_insertion(_request())
+        assert a["finish_hours"] == b["finish_hours"] and a["seed"] == b["seed"] == 5
+
+    def test_lead_time_is_a_task_ahead_of_the_job(self, adapter):
+        no_lead = adapter.assess_insertion(_request())
+        lead = adapter.assess_insertion(_request(insertion={"lead_hours": 4.0}))
+        assert lead["planned_finish_hours"] == pytest.approx(no_lead["planned_finish_hours"] + 4.0)
+        assert any("lead time" in n for n in lead["notes"])
+
+    def test_plan_is_not_mutated_between_requests(self, adapter):
+        first = adapter.assess_insertion(_request())
+        second = adapter.assess_insertion(_request())  # same task id again: no clash
+        assert first["baseline_finish_hours"] == second["baseline_finish_hours"]
+
+    def test_discipline_codes_map_to_plan_skills(self, adapter):
+        assert DEFAULT_SKILL_ALIASES["MECH"] == "MECHANIC"
+        resp = adapter.assess_insertion(_request())
+        assert not any("not used by the plan" in n for n in resp["notes"])
+
+    def test_unknown_skill_is_dropped_with_a_note(self, adapter):
+        resp = adapter.assess_insertion(_request(emergent_task={
+            "required_resources": [{"skill_type": "PAINTER", "crew_count": 1}]}))
+        assert any("'PAINTER' is not used by the plan" in n for n in resp["notes"])
+        assert resp["n_incomplete"] == 0
+
+    def test_custom_alias(self):
+        ad = LogosScheduleAdapter({"RF-22": NPP_OUTAGE}, skill_aliases={"pipefitter": "WELDER"})
+        resp = ad.assess_insertion(_request(emergent_task={
+            "required_resources": [{"skill_type": "PIPEFITTER", "crew_count": 1}]}))
+        assert not any("not used by the plan" in n for n in resp["notes"])
+
+    def test_non_critical_job_leaves_the_finish(self, adapter):
+        # T56 (CCW return to service) has ~200 h of float in the plan.
+        resp = adapter.assess_insertion(_request(
+            emergent_task={"planned_duration_hours": 4.0,
+                           "duration_distribution": {"type": "three_point", "low": 3.0,
+                                                     "mid": 4.0, "high": 6.0},
+                           "required_resources": []},
+            insertion={"after_task_id": "T56"}))
+        assert resp["finish_hours"]["p90"] == pytest.approx(resp["baseline_finish_hours"])
+        assert resp["emergent_criticality"] == pytest.approx(0.0)
+
+    def test_without_a_distribution_no_samples_are_drawn(self, adapter):
+        resp = adapter.assess_insertion(_request(emergent_task={"duration_distribution": None}))
+        assert resp["n_samples"] == 0 and resp["seed"] is None
+        p = resp["planned_finish_hours"]
+        assert resp["finish_hours"] == {"p50": p, "p80": p, "p90": p}
+        assert any("no samples were drawn" in n for n in resp["notes"])
+
+    @pytest.mark.parametrize("dist", [
+        {"type": "empirical", "values": [10.0, 20.0, 30.0], "weights": [0.2, 0.5, 0.3]},
+        {"type": "lognormal", "p50": 20.0, "p80": 26.0},
+        {"type": "lognormal", "median": 20.0, "sigma": 0.2},
+    ])
+    def test_all_stage_d_forms_are_accepted(self, adapter, dist):
+        resp = adapter.assess_insertion(_request(emergent_task={"duration_distribution": dist}))
+        assert resp["finish_hours"]["p50"] is not None
+
+    @pytest.mark.parametrize("over,err,match", [
+        ({"outage_id": None}, ValueError, "outage_id"),
+        ({"emergent_task": {"task_id": None}}, ValueError, "task_id"),
+        ({"emergent_task": {"planned_duration_hours": None}}, ValueError, "planned_duration_hours"),
+        ({"emergent_task": {"planned_duration_hours": -1}}, ValueError, "planned_duration_hours"),
+        ({"emergent_task": {"task_id": "T11"}}, ValueError, "already exists"),
+        ({"insertion": {"after_task_id": "NOPE"}}, KeyError, "NOPE"),
+        ({"insertion": {"lead_hours": -2}}, ValueError, "lead_hours"),
+        ({"emergent_task": {"duration_distribution": {"type": "beta"}}}, ValueError, "beta"),
+    ])
+    def test_malformed_requests_raise(self, adapter, over, err, match):
+        with pytest.raises(err, match=match):
+            adapter.assess_insertion(_request(**over))
+
+
+# ---------------------------------------------------------------------------
+# End to end: DACKAR Stage E through the adapter (skipped without DACKAR)
+# ---------------------------------------------------------------------------
+
+class TestDackarStageEEndToEnd:
+
+    @pytest.fixture()
+    def stage_e(self):
+        stage_mod = pytest.importorskip("dackar.outage.stages.stage_e_schedule")
+        engine_mod = pytest.importorskip("dackar.outage.schedule_engine")
+        ad = LogosScheduleAdapter({"RF-22": NPP_OUTAGE})
+        assert isinstance(ad, engine_mod.ScheduleImpactEngine)
+        cfg = stage_mod.ScheduleImpactConfig(monte_carlo_runs=60, random_seed=3,
+                                             baseline_schedule_version="")
+        return stage_mod.ScheduleImpactAssessor(
+            cfg, schedule_loader=ad.load, schedule_graph_builder=ad, schedule_engine=ad)
+
+    @staticmethod
+    def _inputs():
+        ea = {"activity_id": "RCP1", "outage_id": "RF-22", "planned_duration_hours": 36.0,
+              "actual_start": "2025-04-08T10:00:00", "discipline": "MECH", "crew_size": 2,
+              "raw_description": "RCP-1 seal leak"}
+        analogs = {"duration_distribution": {
+            "p50_hours": 36.0, "p80_hours": 51.0, "p90_hours": 60.0,
+            "confidence_tier": "data_supported", "distribution_type": "empirical",
+            "sample_size": 5,
+            "sampling_distribution": {"type": "three_point", "low": 28.0, "mid": 36.0,
+                                      "high": 60.0, "probabilities": [0.3, 0.4, 0.3],
+                                      "source": "historical_analogs", "n_observations": 5}}}
+        return ea, {"outage_phase": "maintenance"}, analogs, {
+            "run_id": "R-E2E", "started_at": "2025-04-08T10:00:00Z"}
+
+    class _AfterT11:
+        """Precomputed insertion point: after the RCS leak check (critical)."""
+        after_task_id = "T11"
+        insertion_on_cp = True
+
+        @staticmethod
+        def to_insertion_point():
+            return {"emergent_task_id": "EA::RCP1", "after_task_id": "T11",
+                    "before_task_id": "END", "outage_phase": "maintenance",
+                    "proposed_start": None, "proposed_finish": None}
+
+    def test_rcp_seal_leak_after_the_leak_check(self, stage_e):
+        out = stage_e.assess(*self._inputs(), schedule_context=self._AfterT11())
+        cp = out["cp_impact"]
+        assert cp["method"] == METHOD
+        assert cp["cpm_baseline_cp_hours"] == pytest.approx(238.0)
+        assert cp["baseline_cp_hours"] == pytest.approx(319.0)
+        assert cp["cp_drag_hours"] > 0
+        assert cp["cp_sensitivity_score"] == pytest.approx(1.0)
+        assert out["provenance"]["schedule_engine"] == ENGINE_NAME
+        assert out["float_analysis"]["criticality_label"] == "critical"
+
+    def test_insertion_with_float_has_no_resource_constrained_drag(self, stage_e):
+        # Stage E's own insertion point for this start time has ~190 h of float.
+        out = stage_e.assess(*self._inputs())
+        assert out["float_analysis"]["criticality_label"] == "non_critical"
+        assert out["cp_impact"]["cp_drag_hours"] == pytest.approx(0.0)
+        assert out["cp_impact"]["method"] == METHOD
