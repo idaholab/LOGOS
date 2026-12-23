@@ -5,8 +5,8 @@ Importing a Primavera P6 Schedule
 
 Most plants keep their outage schedule in Oracle Primavera P6.
 ``CPM.p6_to_prism`` turns a P6 XER export into a PRISM outage plan in the
-``outage_schema.json`` format, so the scheduler, the Monte Carlo forecast and
-the re-plan run on the plant's own schedule. It also writes a report of
+``outage_schema.json`` format, so the scheduler and the re-plan run on the
+plant's own schedule. It also writes a report of
 everything it approximated, left out or could not resolve. No P6 software or
 XER library is needed.
 
@@ -81,18 +81,35 @@ What is converted
 - **Checks.** The plan is checked against ``outage_schema.json`` and by
   LOGOS's data validator (links, hold points, crafts, equipment, locations,
   loops), plus the plant systems, zones, consumables and substitute crafts the
-  validator does not cover. Every problem is a report error.
+  validator does not cover. Schema violations and the validator's errors are
+  report errors, and its warnings are report warnings (category
+  ``references``, which also holds a loop). The converter also warns when the
+  critical path alone runs past the crew and equipment limits, or past a
+  deadline or time window: the scheduler would leave that work unscheduled.
 
 Calendars
 ^^^^^^^^^
 
 P6 durations and lags are working hours on each activity's calendar, while
-PRISM runs work around the clock. ``calendar='continuous'`` (the default)
-keeps the P6 hours, so work on a 5-day, 8-hour calendar finishes sooner than
-in P6. ``calendar='elapsed'`` stretches durations and lags by 168 over the
-calendar's hours per week, spreading the work evenly over the week. Either
-way, activities on calendars shorter than 24 x 7 are reported. Which hours
-and days are worked, and holidays, are not modelled.
+PRISM runs work around the clock. ``calendar='elapsed'`` (the default)
+stretches durations and lags by 168 over the calendar's hours per week,
+spreading the work evenly over the week, so the plan is as long as in P6.
+Crew and equipment limits, and location periods that run to the end of the
+outage, are extended by the same factor, so the stretched work can still be
+scheduled. ``calendar='continuous'`` keeps the P6 hours, so work on a 5-day,
+8-hour calendar finishes sooner than in P6. When the supplement sets
+``outage.working_hours_per_day`` under 24, ``'continuous'`` is the default,
+since that gate already models the shorter day, and ``'elapsed'`` is refused:
+it would count the calendar twice.
+
+Either way, activities on calendars shorter than 24 x 7 are reported, and a
+project calendar shorter than 24 x 7 is recorded in ``outage.source_calendar``
+(its name, hours per day and week, and the conversion). The DACKAR adapter
+reads it and notes a plan that kept P6's working hours. Which hours and days
+are worked, and holidays, are not modelled; holidays on a 24 x 7 calendar are
+reported. Date constraints and time windows are not stretched, so on a short
+calendar a deadline built for P6's dates can become unmeetable; that is
+reported.
 
 Mid-outage exports
 ^^^^^^^^^^^^^^^^^^
@@ -119,9 +136,12 @@ Each one is reported when it applies.
   ``non_fs_links='drop'`` leaves them out and ``'error'`` refuses them.
   Negative lags (leads) become zero.
 - Not read: shift-based limits, resource calendars, expected-finish dates,
-  suspend and resume dates, and resource-dependent scheduling.
+  suspend and resume dates (a resume date without a suspend date included),
+  and resource-dependent scheduling.
 - A crew or equipment limit whose first row is dated after the outage start
-  leaves no capacity before it.
+  (its start time, or the data date in a re-plan) leaves no capacity before it.
+- In a re-plan, supplement overrides for finished activities are not applied
+  (reported as such, not as missing activities).
 - A truncated or damaged export still converts, with a warning.
 
 Tests

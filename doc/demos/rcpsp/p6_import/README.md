@@ -49,15 +49,26 @@ plan is still written), and 2 when the file can't be converted at all.
   actual finish (or start) plus the lag.
 - **Calendars** (`--calendar`): P6 durations and lags are working hours on
   each activity's calendar, while PRISM runs work around the clock.
-  `continuous` (the default) keeps the P6 hours, so work on a 5-day, 8-hour
-  calendar finishes sooner than in P6. `elapsed` stretches durations and lags
-  by 168 / the calendar's hours per week, spreading the work evenly over the
-  week. Either way, activities on calendars shorter than 24 x 7 are reported.
+  `elapsed` (the default) stretches durations and lags by 168 / the
+  calendar's hours per week, spreading the work evenly over the week, so the
+  plan is as long as in P6; crew and equipment limits, and location periods
+  that run to the end of the outage, are extended by the same factor so the
+  stretched work can still be scheduled. `continuous` keeps the P6 hours, so
+  work on a 5-day, 8-hour calendar finishes sooner than in P6. When the
+  supplement sets `outage.working_hours_per_day` under 24, `continuous` is the
+  default (that gate already models the shorter day) and `elapsed` is refused.
+  Either way, activities on calendars shorter than 24 x 7 are reported, and a
+  shorter project calendar is recorded in `outage.source_calendar`, which the
+  DACKAR adapter reads to note a plan that kept P6's working hours.
 - **Checks:** the plan is checked against `outage_schema.json` by default,
   and every violation is a report error (`--no-validate`, or `validate=False`,
   skips this). LOGOS's data validator always checks links, hold points,
-  crafts, equipment, locations and loops, and the converter adds plant
-  systems, zones, consumables and substitute crafts.
+  crafts, equipment, locations and loops; its errors and warnings go into the
+  report (category `references`, which also holds a loop) and its progress
+  lines are kept off the console. The converter adds plant systems, zones,
+  consumables and substitute crafts, and warns when the critical path alone
+  runs past the crew and equipment limits, or past a deadline or time window,
+  since the scheduler would leave that work unscheduled.
 - **Encoding:** UTF-8 or Windows-1252 is detected; `--encoding` overrides it,
   and bytes that don't decode are counted in a warning.
 - **The site mapping** (`--mapping`) says which activity codes and
@@ -84,13 +95,18 @@ Each one is reported when it applies.
   (leads) become zero.
 - Calendars are approximated: work runs around the clock, either for the P6
   working hours or stretched to elapsed time (see **Calendars**). Which hours
-  and days are worked, and holidays, are not modelled.
+  and days are worked, and holidays, are not modelled; holidays on a 24 x 7
+  calendar are reported. Date constraints and time windows are not stretched,
+  so on a short calendar a deadline built for P6's dates can become unmeetable;
+  that is reported.
 - Milestones get a small positive duration (0.001 h by default), because the
   plan format needs one.
 - Not read yet: shift-based limits, resource calendars, expected-finish dates,
-  suspend/resume dates and resource-dependent scheduling.
+  suspend/resume dates (a resume date without a suspend date included) and
+  resource-dependent scheduling.
 - A crew or equipment limit whose first row is dated after the outage start
-  leaves no capacity before it.
+  (its start time, or the data date in a re-plan) leaves no capacity before
+  it.
 - A truncated or damaged export (no `%E` end marker, rows outside a table or
   with extra cells) still converts, with a warning.
 

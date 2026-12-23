@@ -13,7 +13,7 @@ import importlib.util
 import json
 import logging
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import pytest
 
@@ -257,19 +257,32 @@ class TestActivities:
         assert [_tasks(planned)[k]["duration"] for k in "ABC"] == [10, 10, 10]
         assert _issue(planned, "status", "duration_basis='remaining'")
 
-    def test_other_calendars_are_reported(self, tmp_path):
-        r = convert_xer(_export(tmp_path, [_task("1", "A", 10, clndr="2"), _task("2", "B", 5)]))
+    @pytest.mark.parametrize("mode", [None, "continuous"])
+    def test_other_calendars_are_reported(self, tmp_path, mode):
+        r = convert_xer(_export(tmp_path, [_task("1", "A", 10, clndr="2"), _task("2", "B", 5)]),
+                        calendar=mode)
         assert r.plan["outage"]["working_hours_per_day"] == 24
         [issue] = _issue(r, "calendar")
         assert issue.items == ["A"] and "Day shift (10 h/day)" in issue.message
+        # The project calendar is 24 x 7, so none is recorded.
+        assert "source_calendar" not in r.plan["outage"]
 
     def test_a_short_project_calendar_does_not_gate_the_day(self, tmp_path):
         # PRISM's working day starts at midnight; an 8 h P6 calendar must not become one.
+        # By default the hours are stretched to elapsed time instead.
         r = convert_xer(_export(tmp_path, [_task("1", "A", 10)], calendars=[["1", "5x8", "8"]]))
         assert r.plan["outage"]["working_hours_per_day"] == 24
-        assert _tasks(r)["A"]["duration"] == 10
+        assert _tasks(r)["A"]["duration"] == pytest.approx(30)
+        assert r.plan["outage"]["source_calendar"] == {"name": "5x8", "hours_per_day": 8,
+                                                       "conversion": "elapsed"}
         [issue] = _issue(r, "calendar")
-        assert issue.items == ["A"] and "around the clock" in issue.message
+        assert issue.items == ["A"] and "stretched to elapsed time" in issue.message
+        kept = convert_xer(_export(tmp_path, [_task("1", "A", 10)], calendars=[["1", "5x8", "8"]],
+                                   name="k.xer"), calendar="continuous")
+        assert _tasks(kept)["A"]["duration"] == 10
+        assert kept.plan["outage"]["source_calendar"]["conversion"] == "continuous"
+        [issue] = _issue(kept, "calendar")
+        assert "around the clock" in issue.message
 
     def test_no_project_table(self, tmp_path):
         path = _write(tmp_path, {"TASK": (TASK_FIELDS, [_task("1", "A", 4)])})
@@ -330,7 +343,7 @@ class TestCalendars:
                            **kw)
 
     def test_continuous_keeps_the_p6_hours(self, tmp_path):
-        r = self._convert(tmp_path)
+        r = self._convert(tmp_path, calendar="continuous")
         t = _tasks(r)
         assert [t[k]["duration"] for k in "ABC"] == [16, 8, 12]
         assert t["A"]["successors"] == [{"task_id": "B", "lag_hours": 8}]
@@ -391,6 +404,124 @@ class TestCalendars:
         assert tasks["A"]["duration"] == pytest.approx(67.2)
 
 
+class TestCalendarDefaults:
+    """Elapsed by default; continuous when the supplement already gates the day."""
+
+    SHORT = (["clndr_id", "clndr_name", "day_hr_cnt", "week_hr_cnt"], [["1", "5x8", "8", "40"]])
+
+    def _export(self, tmp_path, tasks=None, end="2025-04-08 00:00", rates=(), name="s.xer",
+                **kw):
+        project = {"PROJECT": (["proj_id", "proj_short_name", "clndr_id", "plan_start_date",
+                                "plan_end_date"], [["100", "OUT-1", "1", "2025-04-07 00:00", end]])}
+        return _export(tmp_path, tasks or [_task("1", "A", 20), _task("2", "B", 20)],
+                       [("1", "2", "PR_FS", "0")], rsrc=RSRC[:1] if rates else (), rates=rates,
+                       assign=[["1", "61", "1"]] if rates else (),
+                       extra={**project, "CALENDAR": self.SHORT}, name=name, **kw)
+
+    def test_the_default_stretches_and_records_the_calendar(self, tmp_path):
+        r = convert_xer(self._export(tmp_path))
+        assert _tasks(r)["A"]["duration"] == pytest.approx(84)
+        assert r.plan["outage"]["source_calendar"] == {
+            "name": "5x8", "hours_per_day": 8, "hours_per_week": 40, "conversion": "elapsed"}
+        assert r.report.ok, r.report.summary()      # the new field passes the schema
+
+    def test_a_supplement_working_day_makes_continuous_the_default(self, tmp_path):
+        r = convert_xer(self._export(tmp_path), supplement={"outage": {"working_hours_per_day": 8}})
+        assert _tasks(r)["A"]["duration"] == 20
+        assert r.plan["outage"]["source_calendar"]["conversion"] == "continuous"
+        assert _issue(r, "calendar", "the default with a supplement working day")
+
+    def test_elapsed_with_a_supplement_working_day_is_refused(self, tmp_path):
+        with pytest.raises(ValueError, match="count the calendar twice"):
+            convert_xer(self._export(tmp_path), calendar="elapsed",
+                        supplement={"outage": {"working_hours_per_day": 8}})
+
+    def test_a_24_hour_supplement_day_keeps_the_elapsed_default(self, tmp_path):
+        r = convert_xer(self._export(tmp_path), supplement={"outage": {"working_hours_per_day": 24}})
+        assert _tasks(r)["A"]["duration"] == pytest.approx(84)
+
+    def test_the_command_line_defaults_to_elapsed(self, tmp_path):
+        out = tmp_path / "plan.json"
+        main([str(self._export(tmp_path)), "-o", str(out), "--no-validate"])
+        tasks = {t["task_id"]: t for t in json.loads(out.read_text())["tasks"]}
+        assert tasks["A"]["duration"] == pytest.approx(84)
+
+    def test_limits_are_extended_for_the_stretched_work(self, tmp_path):
+        rates = [["61", "2", "2025-04-07 00:00"]]
+        kept = convert_xer(self._export(tmp_path, rates=rates), calendar="continuous")
+        stretched = convert_xer(self._export(tmp_path, rates=rates, name="e.xer"))
+        end = lambda r: datetime.fromisoformat(
+            r.plan["resources"][0]["availability_periods"][-1]["end_date"])
+        start = datetime(2025, 4, 7)
+        # Written to the second.
+        assert abs((end(stretched) - start) - (end(kept) - start) * 4.2) < timedelta(seconds=2)
+        assert _issue(stretched, "calendar", "are extended to")
+        # The 40 h chain fits the 48 h horizon, and stretched (168 h) it fits
+        # the stretched one: no horizon warning either way.
+        assert not _issue(kept, "outage", "runs past") and not _issue(stretched, "outage", "runs past")
+
+    def test_location_periods_to_the_end_are_extended(self, tmp_path):
+        locations = [{"location_id": "RB", "description": "Reactor building",
+                      "availability_periods": [{"start_date": "2025-04-07T00:00:00",
+                                                "end_date": "2025-04-08T23:59:59",
+                                                "max_concurrent_tasks": 2}]},
+                     {"location_id": "TB", "description": "Turbine building",
+                      "availability_periods": [{"start_date": "2025-04-07T00:00:00",
+                                                "end_date": "2025-04-07T12:00:00",
+                                                "max_concurrent_tasks": 1}]}]
+        r = convert_xer(self._export(tmp_path), supplement={"locations": locations})
+        ends = {loc["location_id"]: loc["availability_periods"][-1]["end_date"]
+                for loc in r.plan["locations"]}
+        assert ends["TB"] == "2025-04-07T12:00:00"                 # ends before the outage does
+        assert datetime.fromisoformat(ends["RB"]) > datetime(2025, 4, 15)
+        assert _issue(r, "calendar", "Location periods")[0].items == ["RB"]
+
+    def test_a_critical_path_past_the_limits_is_warned(self, tmp_path):
+        long_chain = [_task("1", "A", 40), _task("2", "B", 40)]   # 80 h against a 48 h horizon
+        r = convert_xer(self._export(tmp_path, long_chain, rates=[["61", "2", "2025-04-07 00:00"]]),
+                        calendar="continuous")
+        [w] = _issue(r, "outage", "runs past")
+        assert "80 h" in w.message and "48 h" in w.message
+        no_limits = convert_xer(self._export(tmp_path, long_chain, name="n.xer"),
+                                calendar="continuous")
+        assert not _issue(no_limits, "outage", "runs past")
+
+    def test_a_deadline_the_critical_path_misses_is_warned(self, tmp_path):
+        # Stretched, A (20 h on 5x8) finishes at 84 h, after its 50 h deadline.
+        tasks = [_task("1", "A", 20, cstr=("CS_MEOB", "2025-04-09 02:00")), _task("2", "B", 20)]
+        r = convert_xer(self._export(tmp_path, tasks))
+        assert _issue(r, "constraints", "cannot be met")[0].items == ["A"]
+        kept = convert_xer(self._export(tmp_path, tasks, name="k.xer"), calendar="continuous")
+        assert not _issue(kept, "constraints", "cannot be met")
+
+    def test_limit_rows_at_the_start_time_are_not_late(self, tmp_path):
+        tables = _project("2025-04-07 07:00")
+        at_start = convert_xer(_export(tmp_path, [_task("1", "A", 10)], rsrc=RSRC[:1],
+                                       rates=[["61", "4", "2025-04-07 07:00"]],
+                                       assign=[["1", "61", "2"]], extra=tables))
+        assert not _issue(at_start, "resources", "start after the outage start")
+        later = convert_xer(_export(tmp_path, [_task("1", "A", 10)], rsrc=RSRC[:1],
+                                    rates=[["61", "4", "2025-04-07 09:00"]],
+                                    assign=[["1", "61", "2"]], extra=tables, name="l.xer"))
+        assert _issue(later, "resources", "start after the outage start")[0].items == [
+            "MECH: none for the first 2 h"]
+
+    def test_the_validator_does_not_log_to_the_console(self, tmp_path, caplog):
+        with caplog.at_level("INFO", logger="CPM.validate_outage_data"):
+            convert_xer(self._export(tmp_path))
+        assert not [r for r in caplog.records if r.name == "CPM.validate_outage_data"]
+
+    def test_holidays_on_a_24x7_calendar_are_reported(self, tmp_path):
+        cal = (["clndr_id", "clndr_name", "day_hr_cnt", "week_hr_cnt", "clndr_data"],
+               [["1", "24x7", "24", "168",
+                 "(0||CalendarData()( (0||Exceptions()( (0||0(d|45757)()) ))))"]])
+        r = convert_xer(_export(tmp_path, [_task("1", "A", 10)], extra={"CALENDAR": cal}))
+        [w] = _issue(r, "calendar", "holidays")
+        assert w.items == ["A"]
+        plain = convert_xer(_export(tmp_path, [_task("1", "A", 10)], name="p.xer"))
+        assert not _issue(plain, "calendar", "holidays")
+
+
 # ---------------------------------------------------------------------------
 # Re-plan from a mid-outage export
 # ---------------------------------------------------------------------------
@@ -406,6 +537,12 @@ class TestReplan:
     def _replan(self, tmp_path, **kw):
         return convert_xer(_export(tmp_path, self.TASKS, self.LINKS, data_date="2025-04-09 14:00"),
                            duration_basis="remaining", **kw)
+
+    def test_overrides_for_finished_work_are_not_called_missing(self, tmp_path):
+        r = self._replan(tmp_path, supplement={"task_overrides": {"A": {"blocks_tasks": []},
+                                                                  "NOPE": {}}})
+        assert _issue(r, "supplement", "finished activities")[0].items == ["A"]
+        assert _issue(r, "supplement", "not in the export")[0].items == ["NOPE"]
 
     def test_starts_at_the_data_date_without_finished_work(self, tmp_path):
         r = self._replan(tmp_path)
@@ -701,6 +838,11 @@ class TestUnreadContent:
         assert msgs["Expected-finish dates are not read"] == ["A"]
         assert msgs["Suspended work"] == ["B"]
         assert msgs["Resource-dependent activities are scheduled as task-dependent"] == ["C"]
+
+    def test_a_resume_date_without_a_suspend_date(self, tmp_path):
+        r = convert_xer(_export(tmp_path, [], extra=_task_table(
+            [_task("1", "A", 8)], resume_date={"1": "2025-04-08 00:00"})))
+        assert _issue(r, "activities", "Resume dates without a suspend date")[0].items == ["A"]
 
     def test_resource_calendars_and_shifts(self, tmp_path):
         extra = {"CALENDAR": CALENDARS,

@@ -46,8 +46,9 @@ What is converted from standard P6
 * Project dates → ``outage``.  P6 calendars are not copied to
   ``working_hours_per_day`` (PRISM gates work to that many hours from
   midnight); work runs around the clock and ``calendar`` says whether P6
-  working hours are kept or stretched to elapsed time.  Activities on
-  calendars shorter than 24 x 7 are reported either way.
+  working hours are stretched to elapsed time (the default) or kept.
+  Activities on calendars shorter than 24 x 7 are reported either way, and a
+  shorter project calendar is recorded in ``outage.source_calendar``.
 
 Mid-outage exports
 ------------------
@@ -95,6 +96,7 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+import logging
 import math
 import re
 import sys
@@ -103,6 +105,8 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple, Union
+
+import networkx as nx
 
 JsonDict = Dict[str, Any]
 PathLike = Union[str, Path]
@@ -202,7 +206,20 @@ class ConversionReport:
     counts: Dict[str, int] = field(default_factory=dict)
 
     def add(self, level: str, category: str, message: str, items: Iterable[str] = ()) -> None:
-        """Record an issue; ``items`` are de-duplicated and sorted."""
+        """Record an issue.
+
+        Parameters
+        ----------
+        level : {'error', 'warning', 'info'}
+            How serious it is; any error makes ``ok`` false.
+        category : str
+            Where it applies (see :class:`Issue`).
+        message : str
+            What happened, in plain words.
+        items : iterable of str, optional
+            The activities, crews or other ids it concerns; de-duplicated and
+            sorted.
+        """
         self.issues.append(Issue(level, category, message, sorted({str(i) for i in items})))
 
     def _of(self, level: str) -> List[Issue]:
@@ -332,7 +349,24 @@ class SiteMapping:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "SiteMapping":
-        """A mapping from its JSON form; unknown keys raise ``ValueError``."""
+        """A mapping from its JSON form.
+
+        Parameters
+        ----------
+        data : mapping
+            The fields of :class:`SiteMapping`, plus an optional
+            ``description``; ``resource_types`` is merged over the defaults.
+
+        Returns
+        -------
+        SiteMapping
+            The mapping.
+
+        Raises
+        ------
+        ValueError
+            For an unknown key.
+        """
         known = {"activity_codes", "task_udfs", "wbs_group", "resource_types",
                  "excluded_task_types", "description"}
         bad = set(data) - known
@@ -347,7 +381,24 @@ class SiteMapping:
     def load(
         cls, mapping: Union[None, "SiteMapping", Mapping[str, Any], PathLike]
     ) -> "SiteMapping":
-        """A mapping from None (the default), a mapping, a dict or a JSON file path."""
+        """A mapping from None, a :class:`SiteMapping`, a dict or a JSON file.
+
+        Parameters
+        ----------
+        mapping : None, SiteMapping, mapping or path
+            None gives the default mapping; a :class:`SiteMapping` is
+            returned as is.
+
+        Returns
+        -------
+        SiteMapping
+            The mapping.
+
+        Raises
+        ------
+        ValueError
+            For an unknown key in the dict or file.
+        """
         if mapping is None:
             return cls()
         if isinstance(mapping, SiteMapping):
@@ -549,7 +600,7 @@ def convert_xer(
     project: Optional[str] = None,
     non_fs_links: str = "fs",
     duration_basis: str = "planned",
-    calendar: str = "continuous",
+    calendar: Optional[str] = None,
     milestone_hours: float = DEFAULT_MILESTONE_HOURS,
     add_start_end: bool = True,
     validate: bool = True,
@@ -582,15 +633,21 @@ def convert_xer(
     duration_basis : {'planned', 'remaining'}
         ``'planned'`` (default) uses each activity's planned duration;
         ``'remaining'`` uses the remaining duration, for a mid-outage export.
-    calendar : {'continuous', 'elapsed'}
+    calendar : {'elapsed', 'continuous'}, optional
         P6 durations and lags are working hours on the activity's calendar;
         PRISM runs work around the clock (``working_hours_per_day`` 24, since
-        a shorter day would gate work from midnight).  ``'continuous'``
-        (default) keeps the P6 hours, so work on a calendar shorter than 24 h
-        a day, 7 days a week, finishes sooner than in P6; it is reported.
-        ``'elapsed'`` stretches each duration and lag by its calendar's
-        ``168 / week_hr_cnt`` (or ``24 / day_hr_cnt``), spreading the work
-        evenly over the week; also reported.  A supplement
+        a shorter day would gate work from midnight).  ``'elapsed'`` stretches
+        each duration and lag by its calendar's ``168 / week_hr_cnt`` (or
+        ``24 / day_hr_cnt``), spreading the work evenly over the week, so the
+        plan's length matches P6's; crew and equipment limits, and location
+        periods that run to the end of the outage, are extended by the same
+        factor so the stretched work can still be scheduled.  ``'continuous'``
+        keeps the P6 hours, so work on a calendar shorter than 24 h a day,
+        7 days a week, finishes sooner than in P6.  Both are reported.  The
+        default is ``'elapsed'``, or ``'continuous'`` when the supplement sets
+        ``outage.working_hours_per_day`` under 24 (that gate already models
+        the shorter day); ``'elapsed'`` with such a supplement is refused, as
+        it would count the calendar twice.  A supplement
         ``outage.working_hours_per_day`` is written as given.
     milestone_hours : float
         Duration given to milestones and zero-length activities, which the
@@ -622,13 +679,14 @@ def convert_xer(
         table, several projects and none chosen, no outage start, or (with
         ``non_fs_links='error'``) a link LOGOS cannot represent.
     ValueError
-        For an invalid option, mapping or supplement, or an unknown encoding.
+        For an invalid option, mapping or supplement, an unknown encoding, or
+        ``calendar='elapsed'`` with a supplement working day under 24 h.
     """
     if non_fs_links not in NON_FS_POLICIES:
         raise ValueError(f"non_fs_links must be one of {NON_FS_POLICIES}")
     if duration_basis not in DURATION_BASES:
         raise ValueError(f"duration_basis must be one of {DURATION_BASES}")
-    if calendar not in CALENDAR_MODES:
+    if calendar is not None and calendar not in CALENDAR_MODES:
         raise ValueError(f"calendar must be one of {CALENDAR_MODES}")
     if not (isinstance(milestone_hours, (int, float)) and milestone_hours > 0):
         raise ValueError("milestone_hours must be > 0")
@@ -637,6 +695,19 @@ def convert_xer(
     site = SiteMapping.load(mapping)
     extra = _load_supplement(supplement)
     report = ConversionReport(source=str(path))
+    supplement_day = _num((extra.get("outage") or {}).get("working_hours_per_day"))
+    gated = supplement_day is not None and supplement_day < 24
+    if calendar is None:
+        calendar = "continuous" if gated else "elapsed"
+        if gated:
+            report.add("info", "calendar", "calendar='continuous' (the default with a "
+                       "supplement working day under 24 h): P6 hours are kept and the "
+                       "supplement's day gates the work.")
+    elif calendar == "elapsed" and gated:
+        raise ValueError(
+            "calendar='elapsed' with a supplement outage.working_hours_per_day under 24 would "
+            "count the calendar twice (stretched durations, then gated to a shorter day); use "
+            "calendar='continuous' or drop working_hours_per_day from the supplement")
 
     if not path.is_file():
         raise ConversionError(f"no such file: {path}")
@@ -783,6 +854,17 @@ def convert_xer(
     outage_extra.pop("target_end_date", None)
     outage_extra.pop("working_hours_per_day", None)
     outage.update(outage_extra)
+    project_cal = calendars.get(project_calendar) or {}
+    if calendar_factor(project_calendar) > 1.0 + _HOUR_TOLERANCE and "source_calendar" not in outage:
+        # Information for whoever reads the plan (the DACKAR adapter notes a
+        # plan that kept these working hours).
+        outage["source_calendar"] = {
+            "name": str(project_cal.get("clndr_name") or project_calendar),
+            **{key: _tidy(_num(project_cal.get(col))) for key, col in
+               (("hours_per_day", "day_hr_cnt"), ("hours_per_week", "week_hr_cnt"))
+               if _num(project_cal.get(col))},
+            "conversion": calendar,
+        }
     if start_offset > 0 and not replan:
         report.add("info", "outage", f"The outage starts at {start_dt.strftime('%H:%M')} on "
                    f"{outage['start_date']}: the plan starts at midnight and no work starts before "
@@ -872,6 +954,7 @@ def convert_xer(
     short_calendars: Dict[str, List[str]] = defaultdict(list)    # label -> activities
     factor_of: Dict[str, float] = {}                              # activity -> calendar factor
     calendar_factor_by_label: Dict[str, float] = {}
+    calendars_used: Dict[Optional[str], List[str]] = defaultdict(list)   # clndr -> activities
     constraint_notes: Dict[str, List[str]] = defaultdict(list)
     bad_values: List[str] = []
     bad_holds: List[str] = []
@@ -900,6 +983,8 @@ def convert_xer(
         if row.get("suspend_date"):
             unread["Suspended work: the suspension is not modelled; the remaining duration runs "
                    "without the break"].append(code)
+        elif row.get("resume_date"):
+            unread["Resume dates without a suspend date are not read"].append(code)
         if ttype == "tt_rsrc":
             unread["Resource-dependent activities are scheduled as task-dependent (resource "
                    "calendars are not read)"].append(code)
@@ -923,6 +1008,8 @@ def convert_xer(
         clndr = row.get("clndr_id") or project_calendar
         factor = calendar_factor(clndr)
         factor_of[code] = factor
+        if hours > 0:
+            calendars_used[clndr].append(code)
         if factor > 1.0 + _HOUR_TOLERANCE and hours > 0:
             short_calendars[calendar_label(clndr)].append(code)
             calendar_factor_by_label[calendar_label(clndr)] = factor
@@ -1090,6 +1177,13 @@ def convert_xer(
                 "than in P6 (calendar='elapsed' stretches them to elapsed time).",
                 ids,
             )
+    for clndr, ids in calendars_used.items():
+        # Short calendars are reported above ("which hours and days are worked
+        # is not modelled"); a 24 x 7 calendar with holidays would pass silently.
+        if calendar_factor(clndr) <= 1.0 + _HOUR_TOLERANCE and _has_exceptions(
+                (calendars.get(clndr) or {}).get("clndr_data")):
+            report.add("warning", "calendar", f"Calendar {calendar_label(clndr)} has holidays or "
+                       "other exceptions, which are not read: work runs through them.", ids)
     for note, ids in constraint_notes.items():
         report.add("warning" if "ignored" in note or "treated" in note else "info",
                    "constraints", note + ".", ids)
@@ -1271,6 +1365,18 @@ def convert_xer(
         horizon_end = max(finishes) if finishes else origin + timedelta(days=DEFAULT_HORIZON_DAYS)
         report.add("info", "outage", "No target end date (PROJECT.plan_end_date) in the export; "
                    f"crew and equipment limits run to {horizon_end.strftime('%Y-%m-%d %H:%M')}.")
+    # Stretched work takes that much longer in elapsed time, so the limits
+    # (and location periods that run to the end) must run that much longer
+    # too, or it would be left unscheduled past the last limit.
+    outage_horizon_end = horizon_end
+    stretch = max(calendar_factor_by_label.values(), default=1.0) if calendar == "elapsed" else 1.0
+    if stretch > 1.0 + _HOUR_TOLERANCE:
+        horizon_end = origin + (horizon_end - origin) * stretch
+    if stretch > 1.0 + _HOUR_TOLERANCE and (rates or extra.get("locations")):
+        report.add("info", "calendar", f"Elapsed time: crew and equipment limits, and location "
+                   "periods that run to the end of the outage, are extended to "
+                   f"{horizon_end.strftime('%Y-%m-%d %H:%M')} (the outage horizon "
+                   f"x{_tidy(round(stretch, 4))}, the longest stretch).")
     no_limit, zero_limit, rate_rounded, late_limit = [], [], [], []
 
     def periods(pool: Tuple[str, str], count_key: str) -> List[JsonDict]:
@@ -1289,9 +1395,10 @@ def convert_xer(
             out.append({"start_date": begin.strftime(_OUT_DATETIME),
                         "end_date": min(stop, horizon_end).strftime(_OUT_DATETIME),
                         count_key: n})
-        if rows and rows[0][0] > origin and rows[0][0] < horizon_end:
-            # No row covers the outage start (an explicit 0 row would).
-            gap = (rows[0][0] - origin).total_seconds() / 3600
+        if rows and rows[0][0] > start_dt and rows[0][0] < horizon_end:
+            # No row covers the time work can first start (an explicit 0 row
+            # would): the outage start, or a re-plan's data date.
+            gap = (rows[0][0] - start_dt).total_seconds() / 3600
             late_limit.append(f"{name}: none for the first {_tidy(gap)} h")
         if not out:
             if rows:                  # limits given, but none above zero during the outage
@@ -1356,7 +1463,8 @@ def convert_xer(
         report.add("warning", "resources", "Shift-based limits (RSRC.shift_id) are not read: the "
                    "limits apply all day.", shifts)
     if late_limit:
-        report.add("warning", "resources", "Limits that start after the outage start: these crews "
+        report.add("warning", "resources", "Limits that start after the outage start (the data date, "
+                   "in a re-plan): these crews "
                    "and equipment have no capacity before their first limit row (P6 may instead "
                    "apply the earliest row from the start; check the resource's units table).",
                    late_limit)
@@ -1540,7 +1648,12 @@ def convert_xer(
 
     # ── Supplement: task overrides, plant lists ──────────────────────────
     overrides = extra.get("task_overrides", {})
-    stray = sorted(set(overrides) - set(tasks))
+    finished_codes = set(finished_p6.values())
+    done = sorted(set(overrides) & finished_codes - set(tasks))
+    if done:
+        report.add("info", "supplement", "Task overrides for finished activities, which a "
+                   "re-plan leaves out; not applied.", done)
+    stray = sorted(set(overrides) - set(tasks) - finished_codes)
     if stray:
         report.add(
             "warning", "supplement", "Task overrides for activities not in the export.", stray
@@ -1599,6 +1712,10 @@ def convert_xer(
     for key in ("consumables", "plant_systems", "safety_functions"):
         if key in extra:
             plan[key] = copy.deepcopy(extra[key])
+    if horizon_end > outage_horizon_end:
+        _extend_location_periods(plan["locations"], outage_horizon_end, horizon_end, report)
+    _check_horizon(plan, (horizon_end - origin).total_seconds() / 3600.0
+                   if resources or equipment else None, report)
     if replan and (plan.get("consumables") or consumed):
         _replan_stock(plan.get("consumables", []), consumed, consumed_by, rebase, report)
     rebase.report(report)
@@ -1614,6 +1731,122 @@ def convert_xer(
         "locations": len(plan["locations"]),
     })
     return Conversion(plan=plan, report=report)
+
+
+_EXCEPTION = re.compile(r"Exceptions\(\)\(\s*\(0\|\|\d+\(d\|\d+")
+
+
+def _has_exceptions(clndr_data: Any) -> bool:
+    """True when a P6 ``clndr_data`` lists at least one exception date.
+
+    Parameters
+    ----------
+    clndr_data : str or None
+        The CALENDAR row's ``clndr_data`` text.
+
+    Returns
+    -------
+    bool
+        Whether its ``Exceptions`` block holds a dated entry.
+    """
+    return bool(clndr_data) and bool(_EXCEPTION.search(str(clndr_data)))
+
+
+def _extend_location_periods(locations: List[JsonDict], outage_end: datetime,
+                             horizon_end: datetime, report: ConversionReport) -> None:
+    """Extend location periods that run to the end of the outage, in place.
+
+    In elapsed mode the work takes longer than the outage dates in the
+    export, so a location's last period, when it reaches the outage horizon
+    (the target end date's end of day), is extended to the stretched horizon.
+
+    Parameters
+    ----------
+    locations : list of dict
+        The plan's locations (from the supplement).
+    outage_end : datetime
+        The outage horizon before stretching.
+    horizon_end : datetime
+        The stretched horizon.
+    report : ConversionReport
+        Extended locations are reported here.
+    """
+    extended = []
+    for loc in locations:
+        periods = loc.get("availability_periods") or []
+        ends = [(_parse_dt(p.get("end_date")), i) for i, p in enumerate(periods)]
+        ends = [(d, i) for d, i in ends if d is not None]
+        if not ends:
+            continue
+        last, i = max(ends)
+        if last.date() >= outage_end.date() and last < horizon_end:
+            periods[i]["end_date"] = horizon_end.strftime(_OUT_DATETIME)
+            extended.append(str(loc.get("location_id")))
+    if extended:
+        report.add("info", "calendar", "Location periods that run to the end of the outage, "
+                   f"extended to {horizon_end.strftime('%Y-%m-%d %H:%M')} for the elapsed-time "
+                   "work.", extended)
+
+
+def _check_horizon(plan: JsonDict, horizon_hours: Optional[float],
+                   report: ConversionReport) -> None:
+    """Warn about work the critical path alone shows cannot be scheduled.
+
+    Work that is ready after the last limit period has no capacity, and work
+    whose deadline or last time window closes before its critical-path finish
+    can never meet it; the scheduler leaves both unscheduled and shows them
+    only as incomplete activities.  Resources can only make this later.
+
+    Parameters
+    ----------
+    plan : dict
+        The converted plan.
+    horizon_hours : float or None
+        End of the crew and equipment limit periods, in hours from the outage
+        start; None when the plan has no limits.
+    report : ConversionReport
+        The warnings go here.
+    """
+    graph = nx.DiGraph()
+    for t in plan["tasks"]:
+        graph.add_node(t["task_id"], duration=float(t.get("duration") or 0.0),
+                       earliest=float(t.get("window_earliest_start_hours") or 0.0))
+    for t in plan["tasks"]:
+        for succ in t.get("successors") or []:
+            sid, lag = (succ, 0.0) if isinstance(succ, str) else (succ.get("task_id"),
+                                                                  float(succ.get("lag_hours") or 0))
+            if sid in graph:
+                graph.add_edge(t["task_id"], sid, lag=lag)
+    try:
+        order = list(nx.topological_sort(graph))
+    except nx.NetworkXUnfeasible:
+        return                       # a loop is reported by the reference checks
+    finish: Dict[str, float] = {}
+    for n in order:
+        start = max([graph.nodes[n]["earliest"]]
+                    + [finish[p] + graph.edges[p, n]["lag"] for p in graph.predecessors(n)])
+        finish[n] = start + graph.nodes[n]["duration"]
+    missed = []
+    for t in plan["tasks"]:
+        tid, done = t["task_id"], finish.get(t["task_id"])
+        if done is None:
+            continue
+        latest = [w.get("latest") for w in t.get("time_windows") or [] if w.get("latest") is not None]
+        if t.get("window_latest_finish_hours") is not None:
+            latest.append(t["window_latest_finish_hours"])
+        if latest and done > max(latest) + _HOUR_TOLERANCE:
+            missed.append(tid)
+    if missed:
+        report.add("warning", "constraints", "Deadlines or time windows that close before the "
+                   "activity's critical-path finish: they cannot be met, and the scheduler leaves "
+                   "the work, and what follows it, unscheduled. Check the constraint (or, for stretched work, whether "
+                   "the window should move too).", missed)
+    length = max(finish.values(), default=0.0)
+    if horizon_hours is not None and length > horizon_hours + _HOUR_TOLERANCE:
+        report.add("warning", "outage", f"The critical path ({_tidy(round(length, 1))} h) runs past "
+                   f"the end of the crew and equipment limits ({_tidy(round(horizon_hours, 1))} h "
+                   "from the outage start): work ready after that has no capacity and stays "
+                   "unscheduled. Check the target end date and the limits.")
 
 
 def _milestone(task_id: str, description: str, hours: float) -> JsonDict:
@@ -1809,7 +2042,14 @@ def _check_references(plan: JsonDict, report: ConversionReport) -> None:
     from .validate_outage_data import OutageDataValidator
 
     validator = OutageDataValidator(str(SCHEMA_PATH))   # the schema is not used here
-    validator.validate_referential_integrity(plan)
+    # Its findings go to the report; keep its progress lines off the console.
+    vlog = logging.getLogger(OutageDataValidator.__module__)
+    level = vlog.level
+    vlog.setLevel(logging.CRITICAL)
+    try:
+        validator.validate_referential_integrity(plan)
+    finally:
+        vlog.setLevel(level)
     if validator.errors:
         report.add("error", "references", "The plan does not pass LOGOS's reference checks.",
                    validator.errors)
@@ -1890,8 +2130,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--project", help="project ID when the file holds several")
     ap.add_argument("--non-fs-links", choices=NON_FS_POLICIES, default="fs")
     ap.add_argument("--duration-basis", choices=DURATION_BASES, default="planned")
-    ap.add_argument("--calendar", choices=CALENDAR_MODES, default="continuous",
-                    help="keep P6 working hours (continuous) or stretch them to elapsed time")
+    ap.add_argument("--calendar", choices=CALENDAR_MODES, default=None,
+                    help="stretch P6 working hours to elapsed time (elapsed, the default) or "
+                         "keep them (continuous; the default when the supplement sets a "
+                         "working day under 24 h)")
     ap.add_argument("--milestone-hours", type=float, default=DEFAULT_MILESTONE_HOURS)
     ap.add_argument("--encoding", help="text encoding of the export (default: UTF-8 if it decodes, "
                     "else Windows-1252)")

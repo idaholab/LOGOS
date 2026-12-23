@@ -175,7 +175,8 @@ def _issue(result, category, contains=""):
 
 @pytest.fixture()
 def planned(tmp_path):
-    return convert_xer(_write(tmp_path), supplement=SUPPLEMENT)
+    # P6's working hours as they are, to check what is read.
+    return convert_xer(_write(tmp_path), supplement=SUPPLEMENT, calendar="continuous")
 
 
 class TestPlannedConversion:
@@ -225,10 +226,12 @@ class TestPlannedConversion:
         assert sorted(w.items) == ["A100", "A110", "M-BEGIN"]
         assert not _issue(planned, "links", "Out-of-sequence")
 
-    def test_elapsed_calendar_stretches_the_day_shift(self, tmp_path):
-        r = convert_xer(_write(tmp_path), supplement=SUPPLEMENT, calendar="elapsed")
+    @pytest.mark.parametrize("mode", [None, "elapsed"])       # elapsed is the default
+    def test_elapsed_calendar_stretches_the_day_shift(self, tmp_path, mode):
+        r = convert_xer(_write(tmp_path), supplement=SUPPLEMENT, calendar=mode)
         t = _tasks(r)
         assert t["A100"]["duration"] == pytest.approx(16 * 168 / 40)
+        assert t["A100"]["successors"] == [{"task_id": "A110", "lag_hours": pytest.approx(8.4)}]
         assert t["A120"]["duration"] == pytest.approx(24)          # 24 x 7: unchanged
 
 
@@ -236,7 +239,7 @@ class TestReplanFromTheDataDate:
     @pytest.fixture()
     def replan(self, tmp_path):
         return convert_xer(_write(tmp_path, data_date="2025-05-07 12:00"), supplement=SUPPLEMENT,
-                           duration_basis="remaining")
+                           duration_basis="remaining", calendar="continuous")
 
     def test_finished_work_is_left_out(self, replan):
         t = _tasks(replan)
