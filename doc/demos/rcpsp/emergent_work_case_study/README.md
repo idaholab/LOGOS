@@ -69,7 +69,15 @@ The run is seeded, so it reproduces exactly.
   plan of record, and the job joins when its predecessor finishes. That's the right
   baseline for the job's own effect, but a planner would re-sequence after the
   insertion. Large knock-on delays (the 79 h cases) are therefore an upper bound.
-  Re-planning after an accepted insertion is planned follow-up work.
+  LOGOS's `Pert.replan` can re-sequence after an accepted insertion, with a
+  frozen window, pinned activities, and the plan-of-record or a re-optimized
+  order; this study doesn't use it yet. Offering a re-planned impact next to the
+  plan-of-record one would bound those cases from below.
+- **No insertion times.** Each scenario gives the insertion point as a task pair,
+  with no planned start or finish and no detection time. So Stage E skips its
+  resource-conflict check, the defer option never sees a conflict, insert-now
+  reads "Insertion point: TBD", and no earliest start is sent to the adapter: the
+  job starts as soon as its predecessor finishes.
 - **Greedy dispatch.** The scheduler is a heuristic, so a small change can move a
   tight plan between its sequences. Keeping the plan's order removes most of that,
   and no insertion in this study gives a negative delay. A job of zero length
@@ -84,8 +92,9 @@ The run is seeded, so it reproduces exactly.
 
 ## Running it
 
-It needs a DACKAR checkout with the Stage E schedule-engine interface (DACKAR
-commit `d739af3d` or later). The script also calls three private helpers, so a
+It needs a DACKAR checkout with the Stage E schedule-engine interface, contract
+version 1.1 (DACKAR commit `c527b47e` or later; the recorded results were made
+with `d739af3d` and are unchanged with `c527b47e`). The script also calls three private helpers, so a
 change to them can break it without breaking either package's tests:
 LOGOS's `CPM.monte_carlo._baseline_priorities`, and the Millbrook Unit 2
 example's `_ground_truth` and `_activity`. By default the script looks for

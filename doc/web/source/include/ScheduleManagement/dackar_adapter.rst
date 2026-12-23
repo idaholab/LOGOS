@@ -65,7 +65,9 @@ The request names the outage, the job (its id, planned duration, optional
 duration distribution, crews and location) and where it goes: after
 ``after_task_id`` and before ``before_task_id``, with an optional permit or
 approval lead time. A missing ``before_task_id`` puts the job before END, and
-a missing ``after_task_id`` after START. All times are hours from the outage
+a missing ``after_task_id`` after START. An optional ``earliest_start_hours``
+(DACKAR sends the job's actual start, or else its detection time) holds the job
+until then; a lead time runs from it. All times are hours from the outage
 start.
 
 .. list-table::
@@ -90,10 +92,19 @@ start.
    * - ``n_samples``, ``n_incomplete``
      - Samples run, and how many could not finish every activity. Without a
        distribution, one run at the planned duration is the only sample.
+   * - ``contract_version``
+     - The contract version the adapter implements (``CONTRACT_VERSION``,
+       1.1). A request with a different major version gets a note.
+   * - ``working_hours_per_day``
+     - The plan's working day. Under 24 h, LOGOS allows work only in that
+       shift each day while durations count elapsed hours, so the finishes
+       are not comparable with an unconstrained critical path that ignores the
+       shift; the response then carries a note.
    * - ``notes``
      - Plain-language notes: crews or locations not in the plan, a crew larger
-       than the plan ever has, samples that could not finish, a plan that
-       finishes earlier with the job (a priority-rule effect).
+       than the plan ever has, a job held until its earliest start, samples
+       that could not finish, a plan that finishes earlier with the job (a
+       priority-rule effect).
 
 Every number in the response is finite or ``null``. The adapter raises
 ``ValueError`` for a malformed request, an insertion after END, before START or
@@ -111,9 +122,12 @@ DACKAR's ``dackar.outage.schedule_engine`` module defines the request and the
 response, and checks every response before Stage E uses it.
 ``tests/unit_tests/CPM/test_dackar_adapter.py`` checks the adapter against a
 copy of DACKAR's required keys. When DACKAR is importable, it also runs
-DACKAR's own response check on several kinds of request and runs DACKAR's
-Stage E end to end through the adapter; those tests are skipped otherwise. A
-change to the contract therefore needs a change in both repositories.
+DACKAR's own response check on several kinds of request, checks that both
+sides use the same ``CONTRACT_VERSION``, and runs DACKAR's Stage E end to end
+through the adapter; those tests are skipped otherwise. The
+``DACKAR integration`` GitHub workflow runs them, and the case study's headline
+figures, against a pinned DACKAR commit. A change to the contract therefore
+needs a change in both repositories, and a new pin.
 
 The case study in ``doc/demos/rcpsp/emergent_work_case_study`` runs DACKAR's
 synthetic Millbrook Unit 2 scenarios through the adapter and compares the

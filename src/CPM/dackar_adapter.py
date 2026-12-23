@@ -91,6 +91,11 @@ logger = logging.getLogger(__name__)
 ENGINE_NAME = 'logos.CPM.dackar_adapter'
 METHOD = 'resource_constrained_monte_carlo'
 
+CONTRACT_VERSION = '1.1'
+"""Version of DACKAR's schedule-engine contract this adapter implements
+(``dackar.outage.schedule_engine.CONTRACT_VERSION``).  1.1 adds the optional
+``insertion.earliest_start_hours`` and ``contract_version``."""
+
 DEFAULT_SKILL_ALIASES: Dict[str, str] = {
     'MECH': 'MECHANIC',
     'MECHANICAL': 'MECHANIC',
@@ -352,9 +357,11 @@ class LogosScheduleAdapter:
                     "location_id": null                   # optional
                   },
                   "insertion": {"after_task_id": "T11", "before_task_id": "END",
-                                "lead_hours": 0.0},
+                                "lead_hours": 0.0,
+                                "earliest_start_hours": 30.0},  # optional
                   "n_samples": 1000,
-                  "seed": 42
+                  "seed": 42,
+                  "contract_version": "1.1"                # optional
                 }
 
             ``planned_duration_hours`` is the job's duration used for the
@@ -364,7 +371,10 @@ class LogosScheduleAdapter:
             then through :data:`DEFAULT_SKILL_ALIASES`.  Without
             ``duration_distribution`` one run at the planned duration is the
             only sample (``n_samples`` 1; ``finish_hours`` then all equal
-            ``planned_finish_hours``).
+            ``planned_finish_hours``).  ``earliest_start_hours`` (hours from
+            the outage start) holds the job, or its lead-time task, until
+            then: the job starts no earlier than it plus ``lead_hours``.  A
+            request with a different major ``contract_version`` is noted.
 
         Returns
         -------
@@ -374,8 +384,9 @@ class LogosScheduleAdapter:
             ``None`` when unreachable), ``probability_of_meeting_baseline``,
             ``emergent_criticality``, ``n_samples``, ``n_incomplete``,
             ``blocked``, ``seed``, ``sgs``, ``priority_rule``,
-            ``priority_policy``, ``elapsed_seconds`` and ``notes``.  Every
-            number is finite or ``None``.
+            ``priority_policy``, ``elapsed_seconds``, ``contract_version``,
+            ``working_hours_per_day`` and ``notes``.  Every number is finite
+            or ``None``.
 
         Raises
         ------
@@ -397,6 +408,17 @@ class LogosScheduleAdapter:
             raise ValueError(f"emergent task id {task_id!r} already exists in the plan")
 
         notes: List[str] = []
+        requested = req['contract_version']
+        if requested is not None and requested.split('.')[0] != CONTRACT_VERSION.split('.')[0]:
+            notes.append(f"The request uses contract version {requested}; this adapter "
+                         f"implements {CONTRACT_VERSION}.")
+        day = float(getattr(plan, 'working_hours_per_day', 24) or 24)
+        if day < 24:
+            notes.append(
+                f"The plan works {day:g} h a day: LOGOS allows work only in that shift each "
+                "day, while durations still count elapsed hours. Finishes are hours from the "
+                "outage start, and an unconstrained critical path that ignores the shift is "
+                "not comparable with them.")
         if self._outage_only_source(outage_id, version):
             notes.append(f"No plan is configured for version {version!r} of {outage_id!r}; "
                          "the outage's plan was used.")
@@ -453,6 +475,8 @@ class LogosScheduleAdapter:
             'priority_rule': self.priority_rule,
             'priority_policy': self.priority_policy,
             'priority_order': 'plan_of_record' if self._fix_order else 'reranked',
+            'contract_version': CONTRACT_VERSION,
+            'working_hours_per_day': day,
             'notes': notes,
         }
 
@@ -482,7 +506,8 @@ class LogosScheduleAdapter:
         dict
             ``outage_id``, ``version``, ``task`` (the emergent task dict),
             ``task_id``, ``planned``, ``after_id``, ``before_id``, ``lead``,
-            ``n_samples``, ``seed`` and ``distribution``.
+            ``earliest`` (None when not given), ``n_samples``, ``seed``,
+            ``distribution`` and ``contract_version`` (None when not given).
 
         Raises
         ------
@@ -504,6 +529,14 @@ class LogosScheduleAdapter:
         lead = _finite(insertion.get('lead_hours') or 0.0, "request.insertion.lead_hours")
         if lead < 0:
             raise ValueError("request.insertion.lead_hours must be >= 0")
+        earliest = insertion.get('earliest_start_hours')
+        if earliest is not None:
+            earliest = _finite(earliest, "request.insertion.earliest_start_hours")
+            if earliest < 0:
+                raise ValueError("request.insertion.earliest_start_hours must be >= 0")
+        version_req = request.get('contract_version')
+        if version_req is not None and not isinstance(version_req, str):
+            raise ValueError(f"request.contract_version must be a string, got {version_req!r}")
         n_samples = request.get('n_samples')
         if n_samples is None:
             n_samples = DEFAULT_N_SAMPLES
@@ -516,7 +549,8 @@ class LogosScheduleAdapter:
                 'task': task, 'task_id': task_id, 'planned': planned,
                 'after_id': insertion.get('after_task_id'),
                 'before_id': insertion.get('before_task_id'), 'lead': lead,
-                'n_samples': n_samples, 'seed': request.get('seed'), 'distribution': dist}
+                'earliest': earliest, 'n_samples': n_samples, 'seed': request.get('seed'),
+                'distribution': dist, 'contract_version': version_req}
 
     def _schedule_baseline(self, plan: Pert, outage_id: str) -> Tuple[Pert, float]:
         """Schedule the plan without the job.
@@ -551,22 +585,27 @@ class LogosScheduleAdapter:
 
         Under the baseline policy its priorities dispatch the plan in the
         baseline's start order, with the job joining when it becomes ready.
+        With an earliest start, the first inserted task (the lead time, else
+        the job) gets it as ``window_earliest_start_hours``.
 
         Raises
         ------
         ValueError
             If the insertion makes a cycle.
         """
-        task_id, lead = req['task_id'], req['lead']
+        task_id, lead, earliest = req['task_id'], req['lead'], req['earliest']
+        release = earliest if earliest is not None and earliest > 0 else None
         modified = plan.clone_for_analysis()
         job_after = after_id
         try:
             if lead > 0:
                 lead_id = f"{task_id}::LEAD"
-                modified.insert_task({'task_id': lead_id, 'duration': lead,
-                                      'description': 'Permit / approval lead time',
-                                      'successors': [before_id] if before_id else []},
-                                     after_task_id=after_id, before_task_id=before_id)
+                lead_task = {'task_id': lead_id, 'duration': lead,
+                             'description': 'Permit / approval lead time',
+                             'successors': [before_id] if before_id else []}
+                if release is not None:
+                    lead_task['window_earliest_start_hours'] = release
+                modified.insert_task(lead_task, after_task_id=after_id, before_task_id=before_id)
                 job_after = lead_id
                 notes.append(f"Permit/approval lead time of {lead:g} h modelled as a task "
                              "with no resources ahead of the emergent job.")
@@ -574,6 +613,8 @@ class LogosScheduleAdapter:
                    'description': req['task'].get('description') or task_id,
                    'successors': [before_id] if before_id else [],
                    'required_resources': resources}
+            if release is not None and lead <= 0:
+                job['window_earliest_start_hours'] = release
             if location:
                 job['location_id'] = location
             modified.insert_task(job, after_task_id=job_after, before_task_id=before_id)
@@ -583,6 +624,10 @@ class LogosScheduleAdapter:
             raise ValueError(f"inserting {task_id!r} after {after_id!r} and before "
                              f"{before_id!r} makes a cycle: {before_id!r} already leads to "
                              f"{after_id!r}") from exc
+        if release is not None:
+            notes.append(f"The job cannot start before {release:g} h (its detection or "
+                         "actual start): it is held until then"
+                         + (", and its lead time runs from then." if lead > 0 else "."))
         if self._fix_order:
             plan_starts = _start_hours(baseline)
             ready = 0.0
@@ -590,6 +635,8 @@ class LogosScheduleAdapter:
                 after_start = plan_starts.get(after_id)
                 ready = (math.inf if after_start is None
                          else after_start + float(plan.task_to_activity[after_id].duration))
+            if release is not None:
+                ready = max(ready, release)
             joined = {}
             if lead > 0:
                 joined[f"{task_id}::LEAD"] = ready

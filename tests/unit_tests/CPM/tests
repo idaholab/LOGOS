@@ -30,6 +30,10 @@
     type  = 'RavenPython'
     input = 'run_cpm_pytests.py test_consumable_pool.py'
   [../]
+  [./cpm_case_study_headlines]
+    type  = 'RavenPython'
+    input = 'run_cpm_pytests.py test_case_study_headlines.py'
+  [../]
   [./cpm_cpm]
     type  = 'RavenPython'
     input = 'run_cpm_pytests.py test_cpm.py'

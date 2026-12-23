@@ -17,6 +17,7 @@ import pytest
 
 from conftest import REPO_ROOT
 from CPM.dackar_adapter import (
+    CONTRACT_VERSION,
     DEFAULT_SKILL_ALIASES,
     ENGINE_NAME,
     METHOD,
@@ -342,6 +343,112 @@ class TestAssessInsertion:
             adapter.assess_insertion(_request(**over))
 
 
+class TestEarliestStart:
+    """``insertion.earliest_start_hours`` holds the job until it can start."""
+
+    @staticmethod
+    def _planned(adapter, **insertion):
+        req = _request(insertion=insertion, emergent_task={"duration_distribution": None})
+        return adapter.assess_insertion(req)
+
+    def test_the_job_waits_for_its_start(self, adapter):
+        # T11 -> job (20 h) -> END (1 h in this plan): held until 400 h, the
+        # plan finishes at 421 h.
+        resp = self._planned(adapter, earliest_start_hours=400.0)
+        assert resp["planned_finish_hours"] == pytest.approx(421.0)
+        assert resp["finish_hours"]["p50"] == pytest.approx(421.0)
+        assert any("cannot start before 400 h" in n for n in resp["notes"])
+
+    def test_the_lead_time_runs_from_it(self, adapter):
+        resp = self._planned(adapter, earliest_start_hours=400.0, lead_hours=4.0)
+        assert resp["planned_finish_hours"] == pytest.approx(425.0)
+        assert any("lead time runs from then" in n for n in resp["notes"])
+
+    def test_sampled_finishes_wait_too(self, adapter):
+        resp = adapter.assess_insertion(_request(insertion={"earliest_start_hours": 400.0}))
+        # Three-point 10 / 20 / 40 h after 400 h, then END's hour.
+        assert resp["finish_hours"]["p50"] == pytest.approx(421.0)
+        assert resp["finish_hours"]["p90"] == pytest.approx(441.0)
+
+    def test_an_earlier_start_changes_nothing(self, adapter):
+        free = self._planned(adapter)
+        early = self._planned(adapter, earliest_start_hours=1.0)
+        zero = self._planned(adapter, earliest_start_hours=0.0)
+        assert early["planned_finish_hours"] == pytest.approx(free["planned_finish_hours"])
+        assert zero["planned_finish_hours"] == pytest.approx(free["planned_finish_hours"])
+        assert not any("cannot start before" in n for n in zero["notes"])
+
+    def test_the_plan_of_record_order_waits_for_it(self, adapter):
+        # After T01 (finishes early) but held until 200 h: the job joins the
+        # dispatch order at 200 h, not at T01's finish, so planned work that
+        # starts before 200 h keeps its place ahead of it.
+        req = _request(insertion={"after_task_id": "T01", "before_task_id": None,
+                                  "earliest_start_hours": 200.0},
+                       emergent_task={"duration_distribution": None})
+        captured = {}
+        orig = LogosScheduleAdapter._plan_with_job
+
+        def spy(self, *a, **kw):
+            captured["pert"] = orig(self, *a, **kw)
+            return captured["pert"]
+
+        LogosScheduleAdapter._plan_with_job = spy
+        try:
+            adapter.assess_insertion(req)
+        finally:
+            LogosScheduleAdapter._plan_with_job = orig
+        prio = captured["pert"].priorities
+        starts = self._starts(adapter)
+        assert starts["T01"] + 50.0 < 200.0  # T01 really finishes long before
+        before = [t for t, h in starts.items() if h is not None and h < 200.0]
+        after = [t for t, h in starts.items() if h is not None and h > 200.0]
+        assert before and after
+        assert all(prio[t] > prio["EA::ACT-1"] for t in before)
+        assert all(prio[t] < prio["EA::ACT-1"] for t in after)
+
+    @staticmethod
+    def _starts(adapter):
+        from CPM.dackar_adapter import _start_hours
+        plan = adapter._plan_pert("RF-22", "working")
+        baseline, _ = adapter._schedule_baseline(plan, "RF-22")
+        return _start_hours(baseline)
+
+    @pytest.mark.parametrize("value,match", [
+        (-1.0, "earliest_start_hours must be >= 0"),
+        (float("nan"), "earliest_start_hours"),
+        ("30", "earliest_start_hours"),
+        (True, "earliest_start_hours"),
+    ])
+    def test_bad_values_raise(self, adapter, value, match):
+        with pytest.raises(ValueError, match=match):
+            adapter.assess_insertion(_request(insertion={"earliest_start_hours": value}))
+
+
+class TestContractVersionAndShifts:
+
+    def test_response_reports_its_version_and_day(self, adapter):
+        resp = adapter.assess_insertion(_request(contract_version=CONTRACT_VERSION))
+        assert resp["contract_version"] == CONTRACT_VERSION == "1.1"
+        assert resp["working_hours_per_day"] == 24
+        assert not any("contract version" in n or "h a day" in n for n in resp["notes"])
+
+    def test_another_major_version_is_noted(self, adapter):
+        resp = adapter.assess_insertion(_request(contract_version="2.0"))
+        assert any("contract version 2.0" in n for n in resp["notes"])
+
+    def test_a_version_that_is_not_text_raises(self, adapter):
+        with pytest.raises(ValueError, match="contract_version"):
+            adapter.assess_insertion(_request(contract_version=1.1))
+
+    def test_a_short_working_day_is_noted(self, plan_json):
+        plan = copy.deepcopy(plan_json)
+        plan["outage"]["working_hours_per_day"] = 12
+        resp = LogosScheduleAdapter({"RF-22": plan}).assess_insertion(
+            _request(emergent_task={"duration_distribution": None}))
+        assert resp["working_hours_per_day"] == 12
+        assert any("works 12 h a day" in n for n in resp["notes"])
+
+
 class TestPlansThatCannotFinish:
 
     def test_some_samples_not_finishing_are_counted(self, adapter, monkeypatch):
@@ -584,6 +691,11 @@ class TestDackarContract:
     def test_required_keys_match_dackar(self, engine_mod):
         assert tuple(engine_mod.RESPONSE_REQUIRED_KEYS) == RESPONSE_REQUIRED_KEYS
 
+    def test_contract_version_matches_dackar(self, engine_mod):
+        if not hasattr(engine_mod, "CONTRACT_VERSION"):
+            pytest.skip("this DACKAR predates contract versions")
+        assert engine_mod.CONTRACT_VERSION == CONTRACT_VERSION
+
     @pytest.mark.parametrize("over", [
         {},
         {"emergent_task": {"duration_distribution": None}},
@@ -592,6 +704,8 @@ class TestDackarContract:
                            "required_resources": [{"skill_type": "MECH", "crew_count": 999}]}},
         {"insertion": {"after_task_id": "T11", "before_task_id": None}},
         {"insertion": {"lead_hours": 6.0}},
+        {"insertion": {"earliest_start_hours": 400.0, "lead_hours": 2.0}},
+        {"contract_version": "1.1"},
     ])
     def test_every_response_passes_dackars_check(self, engine_mod, adapter, over):
         resp = adapter.assess_insertion(_request(**over))
