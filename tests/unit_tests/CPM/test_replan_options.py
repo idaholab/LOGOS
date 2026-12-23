@@ -481,3 +481,235 @@ class TestCompareReplans:
             p.compare_replans(40.0, shift_hours=0)
         with pytest.raises(ValueError, match="empty"):
             p.compare_replans(40.0, alternatives=[])
+
+
+# ---------------------------------------------------------------------------
+# Review fixes: graph-built plans, system states, the frozen window, ties
+# ---------------------------------------------------------------------------
+
+from CPM.outage_data import EquipmentPool, LocationPool, ResourcePool, SystemStatePool  # noqa: E402
+
+_T0 = datetime(2026, 1, 1)
+
+
+def _graph_plan(chain, extra_edges=(), states=None):
+    """Plan built from a graph (no JSON): ``chain`` is ``[(name, hours), ...]``
+    run in order; ``extra_edges`` adds ``(pred, succ)`` links; ``states`` maps a
+    name to its required ``(system, state)``.  Empty pools, so only precedence
+    and system states bind."""
+    acts = {name: Activity(name, float(h)) for name, h in chain}
+    start, end = Activity("START", 0.0), Activity("END", 0.0)
+    for name, (system, state) in (states or {}).items():
+        acts[name].required_system_states = [{"system_id": system, "required_state": state}]
+    fwd = {start: [], end: []}
+    fwd.update({a: [] for a in acts.values()})
+    names = [n for n, _ in chain]
+    for a, b in zip(names, names[1:]):
+        fwd[acts[a]].append(acts[b])
+    for a, b in extra_edges:
+        fwd[acts[a]].append(acts[b])
+    has_pred = {s for succs in fwd.values() for s in succs}
+    for a in acts.values():
+        if a not in has_pred:
+            fwd[start].append(a)
+        if not fwd[a]:
+            fwd[a].append(end)
+    p = Pert(graph=fwd)
+    p.crew_pool, p.equipment_pool, p.location_pool = ResourcePool(), EquipmentPool(), LocationPool()
+    if states:
+        systems = sorted({s for s, _ in states.values()})
+        p.system_state_pool = SystemStatePool.from_json(
+            [{"system_id": s, "description": s, "valid_states": ["ISOLATED", "ENERGIZED"]}
+             for s in systems])
+    p.startTime = _T0
+    p.generateInfo()
+    p.calculateScheduleWithResources()
+    return p
+
+
+def _state_overlaps(p):
+    """Pairs of activities that overlap in time while needing one system in different states."""
+    held = []
+    for a in p.forwardDict:
+        st, et = a.returnAbsTimes()
+        for r in getattr(a, "required_system_states", []) or []:
+            if st is not None and et is not None and et > st:
+                held.append((a.name, st, et, r["system_id"], r["required_state"]))
+    return sorted({tuple(sorted((x[0], y[0]))) for x in held for y in held
+                   if x[0] != y[0] and x[3] == y[3] and x[4] != y[4]
+                   and x[1] < y[2] and y[1] < x[2]})
+
+
+class TestGraphBuiltPlans:
+    def test_freeze_on_a_graph_built_plan(self):
+        p = _graph_plan([("A", 4), ("B", 4), ("C", 4), ("D", 4)])
+        before = _starts(p)
+        out = p.replan(5.0, freeze_hours=12)
+        kept = {k["task_id"] for k in out["changes"]["kept"]}
+        assert kept >= {"C", "D"}                  # planned at 8 h and 12 h, inside 5-17 h
+        assert _starts(p) == before
+
+    def test_pins_on_a_graph_built_plan(self):
+        p = _graph_plan([("A", 4), ("B", 4), ("C", 4), ("D", 4)])
+        out = p.replan(5.0, pinned=["D"])
+        assert {k["task_id"] for k in out["changes"]["kept"]} == {"C", "D"}
+
+    def test_compare_replans_on_a_graph_built_plan(self):
+        p = _graph_plan([("A", 4), ("B", 4), ("C", 4), ("D", 4)])
+        rows = p.compare_replans(5.0, pinned=["D"])
+        assert {r["name"] for r in rows} >= {"next shift fixed", "next shift free"}
+        assert all(r["finish_hours"] == 16.0 for r in rows)
+
+
+# A and C need system S in ISOLATED, B and D in ENERGIZED; no precedence among
+# them, so the system state alone sequences them: A, C | B | D or similar.
+_STATE_PLAN = dict(
+    chain=[("A", 4)], extra_edges=(),
+    states={"A": ("S", "ISOLATED"), "B": ("S", "ENERGIZED"),
+            "C": ("S", "ISOLATED"), "D": ("S", "ENERGIZED")})
+
+
+def _state_plan():
+    p = _graph_plan([("A", 4), ("B", 3), ("C", 2), ("D", 4)], states=_STATE_PLAN["states"])
+    # Make the four independent: rebuild without the chain links.
+    acts = {a.name: a for a in p.forwardDict}
+    fwd = {acts["START"]: [acts[n] for n in "ABCD"], acts["END"]: []}
+    fwd.update({acts[n]: [acts["END"]] for n in "ABCD"})
+    q = Pert(graph=fwd)
+    q.crew_pool, q.equipment_pool, q.location_pool = p.crew_pool, p.equipment_pool, p.location_pool
+    q.system_state_pool = p.system_state_pool
+    q.startTime = _T0
+    for a in q.forwardDict:
+        a.reset()
+    q.generateInfo()
+    q.calculateScheduleWithResources()
+    return q
+
+
+class TestSystemStatesOfKeptWork:
+    def test_the_plan_alternates_states(self):
+        p = _state_plan()
+        starts = _starts(p)
+        # The state really sequences them: the ISOLATED pair, then the ENERGIZED pair.
+        assert {starts[n] for n in "AC"} == {0.0} and {starts[n] for n in "BD"} == {4.0}
+        assert _state_overlaps(p) == []
+
+    @pytest.mark.parametrize("hours", [0.5, 2.0, 4.5, 6.0, 8.0])
+    def test_a_frozen_replan_with_no_change_moves_nothing(self, hours):
+        p = _state_plan()
+        before = _starts(p)
+        out = p.replan(hours, freeze_hours=24)
+        assert out["changes"]["not_kept"] == []
+        assert _starts(p) == before
+        assert _state_overlaps(p) == []
+
+    @pytest.mark.parametrize("hours", [0.5, 2.0, 4.5])
+    def test_a_pin_with_no_change_moves_nothing(self, hours):
+        p = _state_plan()
+        before = _starts(p)
+        last = max("ABCD", key=lambda n: before[n])
+        p.replan(hours, pinned=[last])
+        assert _starts(p) == before
+        assert _state_overlaps(p) == []
+
+    def test_kept_work_blocks_conflicting_work_over_its_interval(self):
+        # D (ENERGIZED) is kept at its planned start; a new ISOLATED job that is
+        # ready now may run only where it does not overlap D or another holder.
+        p = _state_plan()
+        new = Activity("NEW", 2.0)
+        new.required_system_states = [{"system_id": "S", "required_state": "ISOLATED"}]
+        p.replan(0.5, freeze_hours=24, new_activities=[new])
+        assert _state_overlaps(p) == []
+        assert next(a for a in p.forwardDict if a.name == "NEW").returnAbsTimes()[0] is not None
+
+
+    def test_a_pinned_job_blocks_conflicting_work_before_it_starts(self):
+        # D (ENERGIZED) is pinned at 4-8 h.  A new 6 h ISOLATED job ready at 0.5 h
+        # would overlap D, although nothing ENERGIZED is held at the replan time.
+        p = _state_plan()
+        new = Activity("NEW", 6.0)
+        new.required_system_states = [{"system_id": "S", "required_state": "ISOLATED"}]
+        p.replan(0.5, pinned=["D"], new_activities=[new])
+        assert _starts(p)["D"] == 4.0
+        assert _state_overlaps(p) == []
+        assert _starts(p)["NEW"] >= 8.0 - 1e-9
+
+
+    def test_kept_work_does_not_release_a_state_others_hold(self):
+        # P (ENERGIZED, 0-8 h) is running at the replan; K (ENERGIZED, 5-7 h) is
+        # pinned.  K never took the lock in the pool, so when it finishes it must
+        # not free the state P still holds: a new ISOLATED job waits for P.
+        acts = {n: Activity(n, h) for n, h in
+                [("START", 0), ("A", 4), ("P", 8), ("Z", 5), ("K", 2), ("END", 0)]}
+        for n, st in [("A", "ISOLATED"), ("P", "ENERGIZED"), ("K", "ENERGIZED")]:
+            acts[n].required_system_states = [{"system_id": "S", "required_state": st}]
+        fwd = {acts["START"]: [acts["A"], acts["P"], acts["Z"]], acts["Z"]: [acts["K"]],
+               acts["A"]: [acts["END"]], acts["P"]: [acts["END"]], acts["K"]: [acts["END"]],
+               acts["END"]: []}
+        p = Pert(graph=fwd)
+        p.crew_pool, p.equipment_pool, p.location_pool = ResourcePool(), EquipmentPool(), LocationPool()
+        p.system_state_pool = SystemStatePool.from_json(
+            [{"system_id": "S", "description": "S", "valid_states": ["ISOLATED", "ENERGIZED"]}])
+        p.startTime = _T0
+        p.generateInfo()
+        p.calculateScheduleWithResources()
+        assert (_starts(p)["P"], _starts(p)["K"]) == (0.0, 5.0)
+        new = Activity("NEW", 1.0)
+        new.required_system_states = [{"system_id": "S", "required_state": "ISOLATED"}]
+        out = p.replan(4.5, pinned=["K"], new_activities=[new])
+        assert [k["task_id"] for k in out["changes"]["kept"]] == ["K"]
+        assert _state_overlaps(p) == []
+        assert _starts(p)["NEW"] >= 8.0 - 1e-9
+
+
+class TestDroppedWorkInTheFrozenWindow:
+    def test_an_overrun_costs_only_the_overrun(self):
+        # A overruns by 1 h: B, C, D lose their planned starts but are not held
+        # back to the end of the frozen window.
+        free = _graph_plan([("A", 4), ("B", 4), ("C", 4), ("D", 4)])
+        fixed = _graph_plan([("A", 4), ("B", 4), ("C", 4), ("D", 4)])
+        r_free = free.replan(2.0, duration_overrides={"A": 5.0})
+        r_fixed = fixed.replan(2.0, duration_overrides={"A": 5.0}, freeze_hours=12)
+        assert _finish(free) == _finish(fixed) == 17.0
+        assert {d["task_id"] for d in r_fixed["changes"]["not_kept"]} >= {"B"}
+        assert r_free["n_completed"] == r_fixed["n_completed"]
+
+    def test_a_deadline_inside_the_window_is_kept(self):
+        p = _graph_plan([("A", 4), ("B", 4), ("C", 4)])
+        b = next(a for a in p.forwardDict if a.name == "B")
+        b.time_windows = [{"earliest": 0.0, "latest": 10.0}]
+        p.calculateScheduleWithResources()
+        out = p.replan(2.0, duration_overrides={"A": 5.0}, freeze_hours=12)
+        assert out["n_completed"] == out["n_activities"]
+        assert not out.get("window_violations")
+        assert _starts(p)["B"] == 5.0
+
+    def test_the_window_never_closes_a_deadline(self):
+        # A new job due by 10 h would be released at the end of a 12 h frozen
+        # window (14 h), after its deadline: the deadline wins.
+        p = _graph_plan([("A", 4), ("B", 4)])
+        urgent = Activity("URGENT", 2.0)
+        urgent.time_windows = [{"earliest": 0.0, "latest": 10.0}]
+        out = p.replan(2.0, freeze_hours=12, new_activities=[urgent])
+        assert out["n_completed"] == out["n_activities"]
+        assert not out.get("window_violations")
+        assert _starts(p)["URGENT"] + 2.0 <= 10.0 + 1e-9
+
+    def test_work_planned_after_the_window_still_waits_for_it(self):
+        p = _graph_plan([("A", 4), ("B", 4)], extra_edges=())
+        late = Activity("LATE", 1.0)
+        p.replan(2.0, freeze_hours=12, new_activities=[late])
+        assert _starts(p)["LATE"] >= 14.0 - 1e-9
+
+
+class TestSameStartOrder:
+    def test_a_milestone_between_two_kept_activities(self):
+        # A -> M (0 h) -> B: M and B start at the same time; M must be decided
+        # first so that B is kept.
+        p = _graph_plan([("A", 4), ("M", 0), ("B", 4)])
+        m = next(a for a in p.forwardDict if a.name == "M")
+        m.duration = 0.0
+        before = _starts(p)
+        out = p.replan(1.0, freeze_hours=12)
+        assert {k["task_id"] for k in out["changes"]["kept"]} >= {"B"}
+        assert _starts(p) == before

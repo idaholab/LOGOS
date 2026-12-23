@@ -141,6 +141,13 @@ class Pert:
         # _resolve_windows() and cleared when the replan finishes.
         self._release_hours: dict = {}
 
+        # Work kept at its planned start by replan() that needs plant system
+        # states: [(Activity, start, end)].  Its locks are not taken in the
+        # (time-less) SystemStatePool, which tracks holders *now*; other work
+        # is checked against these intervals instead (see _kept_state_conflict).
+        # Cleared when the replan finishes.
+        self._kept_locks: list = []
+
         # Store outage data components
         self.outage_data = outage_data
         if outage_data:
@@ -1393,9 +1400,16 @@ class Pert:
         if release and act in release:
             # A replan release time (frozen next shift) raises every window's
             # earliest start; an activity without windows gets one open window.
+            # It never closes a declared window: windows the activity can no
+            # longer finish in after the release are dropped, and if none is
+            # left the declared windows apply unchanged, so a deadline is not
+            # traded for the frozen window.
             r = float(release[act])
-            windows = [(max(e, r), l) for e, l in windows] if windows \
-                else [(r, float('inf'))]
+            if not windows:
+                return [(r, float('inf'))]
+            dur = self._effective_duration(act)
+            raised = [(max(e, r), l) for e, l in windows if max(e, r) + dur <= l + 1e-9]
+            windows = raised or windows
         return windows
 
     def _declared_windows(self, act) -> list:
@@ -2330,6 +2344,7 @@ class Pert:
         # re-acquisition.
         if self.system_state_pool:
             self.system_state_pool.reset()
+        self._kept_locks = []
 
         for act in self.forwardDict.keys():
             st, et = act.returnAbsTimes()
@@ -2442,6 +2457,36 @@ class Pert:
             for req in act.getRequiredSystemStates():
                 self.system_state_pool.acquire(req['system_id'], req['required_state'])
 
+    @staticmethod
+    def _state_conflict(activity, start, end, holders):
+        """The first holder whose plant-system state conflicts with ``activity``.
+
+        Parameters
+        ----------
+        activity : Activity
+            Activity that needs its system states over ``[start, end)``.
+        start, end : datetime
+            Its interval.
+        holders : iterable of tuple
+            ``(Activity, start, end)`` of the work holding states.
+
+        Returns
+        -------
+        Activity or None
+            A holder overlapping ``[start, end)`` that needs one of the same
+            systems in another state, or ``None``.
+        """
+        need = {r['system_id']: r['required_state'] for r in activity.getRequiredSystemStates()}
+        if not need:
+            return None
+        for other, s, e in holders:
+            if other is activity or s is None or e is None or s >= end or e <= start:
+                continue
+            for r in other.getRequiredSystemStates():
+                if need.get(r['system_id'], r['required_state']) != r['required_state']:
+                    return other
+        return None
+
     def _commit_planned_starts(self, pending: list, commit: dict,
                                current_abs: datetime) -> dict:
         """Keep the planned start of the activities in ``commit`` (see
@@ -2454,7 +2499,12 @@ class Pert:
         and its crews, equipment and location fit at that time next to the work
         already running or kept.  A kept activity joins ``self.ongoing`` with
         status ``'in_progress'``; the capacity snapshot then reserves what it
-        uses from its start.
+        uses from its start.  Plant system states are checked over the
+        activity's planned interval against the work running or kept then, and
+        its locks are not taken in the system-state pool, which only knows the
+        holders at the replan time; other work is checked against it through
+        ``self._kept_locks``.  Candidates with the same planned start are taken
+        in topological order, so a zero-duration predecessor is decided first.
 
         Returns
         -------
@@ -2470,9 +2520,11 @@ class Pert:
         eps = self._EVENT_EPSILON
         far = datetime.max
 
+        topo = {a: i for i, a in enumerate(nx.topological_sort(nx.DiGraph(self.forwardDict)))}
+
         def _order(a):
             st = a.returnAbsTimes()[0]
-            return (st if st is not None else far, a.name)
+            return (st if st is not None else far, topo.get(a, 0), a.name)
 
         for act in sorted((a for a in pending if a in commit), key=_order):
             st, et = act.returnAbsTimes()
@@ -2497,10 +2549,23 @@ class Pert:
                 act.status = 'pending'          # fit-check it as a fresh start
                 res_rem, eq_rem, lt_rem, lw_rem, grid = self._build_capacity_snapshots(
                     st, et, extra_boundaries={et})
-                if not self._fits_with_tentative(act, st, res_rem, eq_rem, lt_rem, lw_rem,
-                                                 grid, dose_rem={}):
+                # System states are checked below over the planned interval: the
+                # pool only knows who holds a state at the replan time.
+                states, self.system_state_pool = self.system_state_pool, None
+                try:
+                    fits = self._fits_with_tentative(act, st, res_rem, eq_rem, lt_rem, lw_rem,
+                                                     grid, dose_rem={})
+                finally:
+                    self.system_state_pool = states
+                if not fits:
                     why = ('its crews, equipment or location are no longer '
                            'available at its planned time')
+                elif states:
+                    holders = [(a,) + a.returnAbsTimes() for a in self.ongoing]
+                    other = self._state_conflict(act, st, et, holders)
+                    if other is not None:
+                        why = (f'{other.name} holds a plant system it needs in another '
+                               'state at its planned time')
             if why is not None:
                 not_kept.append({'task_id': act.name, 'reason': commit[act], 'why': why})
                 continue
@@ -2508,7 +2573,9 @@ class Pert:
             act._remaining_duration = max(0.0, (et - st).total_seconds() / 3600.0)
             self.ongoing.append(act)
             running.add(act)
-            self._replay_started(act, hold_locks=True)
+            self._replay_started(act, hold_locks=False)
+            if act.getRequiredSystemStates():
+                self._kept_locks.append((act, st, et))
             kept.append({'task_id': act.name, 'reason': commit[act],
                          'start_hours': (st - self.startTime).total_seconds() / 3600.0})
         return {'kept': kept, 'not_kept': not_kept}
@@ -3251,6 +3318,10 @@ class Pert:
                 "Execute calculateScheduleWithResources() first to establish "
                 "the baseline schedule."
             )
+        # Plans built from a graph do not fill task_to_activity; the frozen
+        # window and the pins look activities up by name.
+        for act in self.forwardDict:
+            self.task_to_activity.setdefault(act.name, act)
         freeze_hours = float(freeze_hours or 0.0)
         if not math.isfinite(freeze_hours) or freeze_hours < 0:
             raise ValueError(f"freeze_hours must be a non-negative number, got {freeze_hours!r}")
@@ -3360,9 +3431,16 @@ class Pert:
         # belt-and-suspenders after _partial_reset may have mutated lists)
         self.nxgraph = nx.DiGraph(self.forwardDict)
 
-        # Frozen window: nothing else starts before it ends.
+        # Frozen window: work planned after it does not move into it, and new
+        # work waits for it to end.  Work that was planned inside the window
+        # but could not keep its start (e.g. a predecessor overran) is not held
+        # back: it starts as soon as its predecessors and resources allow,
+        # instead of being pushed to the end of the window.
+        planned_inside = {act for act in commit
+                          if old_start.get(act.name, math.inf) < window_end}
         self._release_hours = (
-            {act: window_end for act in self.wait} if freeze_hours > 0 else {})
+            {act: window_end for act in self.wait if act not in planned_inside}
+            if freeze_hours > 0 else {})
         external = self.priorities
         try:
             # ── Step 6: partial CPM ───────────────────────────────────────
@@ -3384,6 +3462,7 @@ class Pert:
             )
         finally:
             self._release_hours = {}
+            self._kept_locks = []
             self.priorities = external
 
         result['changes'] = self._replan_changes(
@@ -4974,6 +5053,11 @@ class Pert:
                     req['system_id'], req['required_state']
                 ):
                     return False
+            # Work a replan kept at a later planned start holds its states over
+            # its own interval, not in the pool (see _commit_planned_starts).
+            kept = getattr(self, '_kept_locks', None)
+            if kept and self._state_conflict(activity, start_time, end_time, kept) is not None:
+                return False
 
         return True
 
@@ -6318,7 +6402,9 @@ class Pert:
                     # Fix III: push newly ready activity onto the priority heap
                     if self._priority_cache:
                         self._heap_push(succ)
-            if self.system_state_pool:
+            # Work kept by a replan never took its locks in the pool.
+            if self.system_state_pool and not any(
+                    act is k for k, _, _ in getattr(self, '_kept_locks', ())):
                 for req in act.getRequiredSystemStates():
                     self.system_state_pool.release(
                         req['system_id'], req['required_state']

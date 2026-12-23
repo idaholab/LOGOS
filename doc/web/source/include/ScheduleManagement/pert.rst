@@ -243,17 +243,26 @@ Scenario updates, multi-mode, and replanning
 
   - ``freeze_hours`` keeps the next shift as briefed. Every activity planned
     to start within that many hours keeps its planned start, and no other
-    activity, including a new one, starts before the window ends.
+    activity, including a new one, starts before the window ends. Work that
+    was planned inside the window but cannot keep its start is not held back:
+    it starts as soon as its predecessors and resources allow. The window
+    never closes a time window: if waiting for it would make an activity miss
+    its deadline, the activity's own windows apply instead.
   - ``pinned`` lists activities that keep their planned start wherever it is,
     for example because a vendor crew is booked. The not-yet-started work
     leading to a pinned activity keeps its planned start too, since the pin
     cannot hold otherwise; other work may still start earlier.
 
   Kept activities reserve their crews, equipment, and location from their
-  planned start. An activity cannot be kept when a predecessor now finishes
+  planned start, and hold their plant system states over their planned
+  interval: other work that needs one of those systems in another state cannot
+  overlap them. An activity cannot be kept when a predecessor now finishes
   after its planned start (it now follows a new activity, or an in-progress
-  predecessor overran) or when what it needs is no longer available; it is then
-  rescheduled with the rest. The result's ``changes`` entry lists the activities
+  predecessor overran) or when what it needs is no longer available, including
+  a system held in another state at its planned time; it is then rescheduled
+  with the rest. Activities with the same planned start are decided in
+  precedence order, so a zero-duration milestone does not make its successor
+  lose its start. The result's ``changes`` entry lists the activities
   that were kept and not kept, with the reason, and every activity whose start
   moved, with the old and new start.
 
