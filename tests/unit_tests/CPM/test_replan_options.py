@@ -1,7 +1,7 @@
 """
-Unit tests for the replan stability options (risk-platform plan items 1.7 and
-1.8): ``Pert.replan(freeze_hours=..., pinned=...)``, the ``changes`` report,
-and ``Pert.compare_replans``.
+Unit tests for the replan stability options:
+``Pert.replan(freeze_hours=..., pinned=..., sequence=...)``, the ``changes``
+report, and ``Pert.compare_replans``.
 
 Coverage:
 - Defaults: no freeze and no pins keeps the old behaviour (nothing kept, a
@@ -26,10 +26,12 @@ Coverage:
 """
 import copy
 import glob
+import json
 import os
 import re
 from datetime import datetime, timedelta
 
+import networkx as nx
 import pytest
 
 from conftest import REPO_ROOT, SCHEMA_PATH
@@ -713,3 +715,142 @@ class TestSameStartOrder:
         out = p.replan(1.0, freeze_hours=12)
         assert {k["task_id"] for k in out["changes"]["kept"]} >= {"B"}
         assert _starts(p) == before
+
+
+# ---------------------------------------------------------------------------
+# Review follow-ups: one run when nothing is lost, the fallback on a small
+# plan, the report's added / unscheduled work, pins and input checks
+# ---------------------------------------------------------------------------
+
+def _task(tid, dur, succ, crew=0, **kw):
+    t = {"task_id": tid, "description": tid, "duration": dur, "successors": succ,
+         "location_id": None, "is_hold_point": False, "hold_point_type": None,
+         "blocks_tasks": [], "required_equipment": [],
+         "required_resources": [{"skill_type": "X", "crew_count": crew}] if crew else []}
+    t.update(kw)
+    return t
+
+
+def _deadline_plan(tmp_path):
+    """One crew X.  Plan: C 0-4, A 4-8, B (after E, finish by 12) 8-10."""
+    plan = {"outage": {"outage_id": "FB", "start_date": "2026-01-01",
+                       "target_end_date": "2026-01-10", "working_hours_per_day": 24},
+            "tasks": [_task("START", 0.001, ["A", "C", "E"]), _task("A", 4, ["END"], 1),
+                      _task("C", 4, ["D"], 1), _task("D", 10, ["END"]), _task("E", 5, ["B"]),
+                      _task("B", 2, ["END"], 1, window_latest_finish_hours=12),
+                      _task("END", 0.001, [])],
+            "resources": [{"skill_type": "X", "resource_type": "renewable",
+                           "availability_periods": [{"start_date": "2026-01-01T00:00:00",
+                                                     "end_date": "2026-01-10T00:00:00",
+                                                     "available_count": 1}]}],
+            "equipment": [], "locations": []}
+    path = tmp_path / "deadline.json"
+    path.write_text(json.dumps(plan))
+    return _planned(str(path))
+
+
+class TestFallbackOnASmallPlan:
+    def test_the_old_order_misses_the_deadline_and_reoptimizing_meets_it(self, tmp_path):
+        # C overruns to 7 h: in the old order A goes next and B finishes at 13.
+        p = _deadline_plan(tmp_path)
+        strict = copy.deepcopy(p)._replan_once(1.0, duration_overrides={"C": 7})
+        assert strict["n_completed"] < strict["n_activities"]
+        r = p.replan(1.0, duration_overrides={"C": 7})
+        c = r["changes"]
+        assert c["sequence"] == "reoptimize" and "time window of B" in c["sequence_note"]
+        assert r["n_completed"] == r["n_activities"] and c["complete"]
+        s = _starts(p)                                  # the plan holds the adopted result
+        assert s["B"] == pytest.approx(7.001, abs=1e-3) and s["A"] > s["B"]
+        assert p.replan(2.0)["changes"]["n_moved"] == 0  # and can be replanned again
+
+    def test_one_run_when_the_old_order_loses_nothing(self, monkeypatch):
+        p = _planned()
+        assert p._replan_can_drop_work()
+        expected = copy.deepcopy(p)._replan_once(40.0)
+        calls = []
+        real = Pert._replan_once
+
+        def counting(self, *args, **kwargs):
+            calls.append(kwargs.get("sequence"))
+            return real(self, *args, **kwargs)
+
+        monkeypatch.setattr(Pert, "_replan_once", counting)
+        r = p.replan(40.0)
+        assert calls == ["plan_of_record"]
+        assert r["scheduled_duration"] == expected["scheduled_duration"]
+        assert r["changes"]["moved"] == expected["changes"]["moved"]
+
+
+class TestReportAdditions:
+    def test_new_work_is_listed_as_added(self):
+        p = _planned()
+        r = p.replan(40.0, new_activities=[_job()])
+        [added] = r["changes"]["added"]
+        assert added["task_id"] == "EMERG" and added["new_start_hours"] >= 40.0
+        assert _planned().replan(40.0)["changes"]["added"] == []
+
+    def test_unscheduled_work_is_flagged(self):
+        p = _planned()
+        r = p.replan(40.0, resource_updates=[{"skill_type": "MECHANIC", "from_hour": 40,
+                                              "new_count": 0}])
+        c = r["changes"]
+        assert not c["complete"] and c["unscheduled"]
+        assert len(c["unscheduled"]) == r["n_activities"] - r["n_completed"]
+        rows = _planned().compare_replans(40.0, resource_updates=[
+            {"skill_type": "MECHANIC", "from_hour": 40, "new_count": 0}])
+        assert all(row["complete"] is False for row in rows)
+
+    def test_start_and_end_are_not_listed_as_kept(self, tmp_path):
+        p = _deadline_plan(tmp_path)
+        c = p.replan(1.0, freeze_hours=20.0)["changes"]
+        names = {k["task_id"] for k in c["kept"] + c["not_kept"]}
+        assert names and not names & {"START", "END"}
+
+
+class TestPinInputs:
+    def test_a_string_is_rejected(self):
+        with pytest.raises(TypeError, match="list of task ids"):
+            _planned().replan(40.0, pinned="T12")
+
+    def test_a_new_activity_cannot_be_pinned(self):
+        with pytest.raises(KeyError, match="EMERG"):
+            _planned().replan(40.0, new_activities=[_job()], pinned=["EMERG"])
+
+    def test_a_pin_on_started_work_is_reported(self):
+        p = _planned()
+        started = min((a for a in p.forwardDict if a.name not in ("START", "END")),
+                      key=lambda a: a.returnAbsTimes()[0])
+        c = p.replan(40.0, pinned=[started.name])["changes"]
+        assert c["pins_ignored"] == [{"task_id": started.name,
+                                      "why": "it has already started or finished"}]
+
+    def test_a_pin_that_cannot_hold_is_warned(self, caplog):
+        p = _planned()
+        later = [a.name for a in p.forwardDict
+                 if a.returnAbsTimes()[0] is not None and _hours(p, a.returnAbsTimes()[0]) > 60
+                 and any(r["skill_type"] == "MECHANIC" for r in a.getRequiredResources())]
+        with caplog.at_level("WARNING"):
+            c = p.replan(40.0, pinned=[later[0]], resource_updates=[
+                {"skill_type": "MECHANIC", "from_hour": 40, "new_count": 0}])["changes"]
+        assert [n["task_id"] for n in c["not_kept"] if n["reason"] == "pinned"] == [later[0]]
+        assert f"pinned {later[0]} cannot keep its planned start" in caplog.text
+
+    def test_reoptimize_warns_that_external_priorities_win(self, caplog):
+        p = _planned()
+        p.priorities = {a.name: float(i) for i, a in enumerate(p.forwardDict)}
+        with caplog.at_level("WARNING"):
+            p.replan(40.0, sequence="reoptimize", priority_rule="lf")
+        assert "priority_rule='lf' is ignored" in caplog.text
+
+
+class TestReoptimizeIsTheEarlierReplan:
+    def test_same_schedule_as_the_steps_replan_used_to_run(self):
+        base = _planned_with(J301)
+        p = copy.deepcopy(base)
+        p.replan(22.5, sequence="reoptimize")
+        q = copy.deepcopy(base)       # replan's body before ``sequence`` existed
+        q._partial_reset(22.5)
+        q.nxgraph = nx.DiGraph(q.forwardDict)
+        q._generate_info_from(22.5)
+        q.calculateScheduleWithResources_from(22.5, sgs="max_use_res_ranked", priority_rule="")
+        assert _starts(p) == _starts(q)

@@ -40,12 +40,38 @@ REPLAN_SEQUENCES = ('plan_of_record', 'reoptimize')
 
 
 def _replan_missed_windows(result) -> list:
+    """
+    Activities whose time windows a schedule result missed.
+
+    Parameters
+    ----------
+    result : dict
+        A ``calculateScheduleWithResources*`` result.
+
+    Returns
+    -------
+    list of str
+        Task ids in ``result['window_violations']``, sorted, each once.
+    """
     return sorted({v.get('activity') for v in result.get('window_violations') or []
                    if v.get('activity') is not None})
 
 
 def _replan_problem(result):
-    """What a replan result lost, in words, or None."""
+    """
+    What a replan result lost, in words.
+
+    Parameters
+    ----------
+    result : dict
+        A replan result.
+
+    Returns
+    -------
+    str or None
+        e.g. ``"misses the time window of T19 and leaves 2 activities
+        unscheduled"``; ``None`` when nothing was lost.
+    """
     parts = []
     missed = _replan_missed_windows(result)
     if missed:
@@ -57,7 +83,19 @@ def _replan_problem(result):
 
 
 def _replan_score(result) -> tuple:
-    """Higher is better: more work completed, then fewer missed windows."""
+    """
+    Rank replan results: more work completed, then fewer missed windows.
+
+    Parameters
+    ----------
+    result : dict
+        A replan result.
+
+    Returns
+    -------
+    tuple
+        ``(n_completed, -n_missed_windows)``; higher is better.
+    """
     return (int(result.get('n_completed', 0)), -len(_replan_missed_windows(result)))
 
 
@@ -1413,7 +1451,21 @@ class Pert:
         return windows
 
     def _declared_windows(self, act) -> list:
-        """The activity's own time windows, as ``(earliest_h, latest_h)`` tuples."""
+        """
+        The activity's own time windows.
+
+        Parameters
+        ----------
+        act : Activity
+            The activity.
+
+        Returns
+        -------
+        list of (float, float)
+            ``(earliest_h, latest_h)`` from ``time_windows`` when set, else
+            from ``window_earliest_start_hours`` / ``window_latest_finish_hours``
+            (open ends as 0 and ``inf``); empty without windows.
+        """
         tw = getattr(act, 'time_windows', [])
         if tw:
             return [(float(w['earliest']), float(w['latest'])) for w in tw]
@@ -2433,6 +2485,13 @@ class Pert:
         declared crew counts so the charge matches the assignment actually
         made.  With ``hold_locks`` the activity's system-state locks are
         re-acquired (it still holds them at replan time).
+
+        Parameters
+        ----------
+        act : Activity
+            The started (or kept) activity.
+        hold_locks : bool
+            Whether to take its system-state locks in the pool.
         """
         if self.dose_trackers:
             dose_rate = getattr(act, 'dose_rate_mrem_per_hour', 0.0)
@@ -2506,6 +2565,15 @@ class Pert:
         ``self._kept_locks``.  Candidates with the same planned start are taken
         in topological order, so a zero-duration predecessor is decided first.
 
+        Parameters
+        ----------
+        pending : list of Activity
+            The activities not started at the replan time.
+        commit : dict
+            ``{Activity: reason}`` of the frozen and pinned candidates.
+        current_abs : datetime
+            The replan time.
+
         Returns
         -------
         dict
@@ -2518,13 +2586,13 @@ class Pert:
         done = set(self.completed)
         running = set(self.ongoing)
         eps = self._EVENT_EPSILON
-        far = datetime.max
 
         topo = {a: i for i, a in enumerate(nx.topological_sort(nx.DiGraph(self.forwardDict)))}
 
         def _order(a):
-            st = a.returnAbsTimes()[0]
-            return (st if st is not None else far, topo.get(a, 0), a.name)
+            # Candidates have a planned start (``commit`` holds only those);
+            # one without is rejected below, so its place does not matter.
+            return (a.returnAbsTimes()[0] or current_abs, topo.get(a, 0), a.name)
 
         for act in sorted((a for a in pending if a in commit), key=_order):
             st, et = act.returnAbsTimes()
@@ -3182,10 +3250,22 @@ class Pert:
         work it affects.  (This holds for the strategies that start work in
         priority order, ``max_use_res_ranked`` and ``first``; ``md_knapsack``
         and ``look_ahead`` choose which work to start by their own objective.)
-        ``'reoptimize'`` re-ranks the remaining work with
-        ``priority_rule`` (empty: the external priorities if set, else the
-        slack-based default) from the replan time, which can find a shorter
-        finish but can also move work that no change touched.
+        ``'reoptimize'`` re-ranks the remaining work from the replan time,
+        which can find a shorter finish but can also move work that no change
+        touched; it is what ``replan`` did before ``sequence`` existed.  It
+        ranks with the external priorities when they are set (a
+        ``priority_rule`` is then ignored, with a warning), else with
+        ``priority_rule`` (empty: the slack-based default).
+
+        When the plan has a deadline window, a dose budget or a consumable,
+        the plan-of-record order can leave work unscheduled; the plan is then
+        copied before replanning, and if re-optimizing the copy completes more
+        work or misses fewer windows its result is adopted (``changes``
+        says so).  The plan's activity objects, including ``new_activities``,
+        are then copies: look activities up by name afterwards.
+
+        "Next shift" is a rolling window of ``freeze_hours`` from
+        ``current_time_hours``, not tied to the calendar's shift changes.
 
         Parameters
         ----------
@@ -3218,12 +3298,16 @@ class Pert:
             Length of the frozen window from ``current_time_hours`` (default
             0: nothing frozen).  Typically one shift, e.g. 12.
         pinned : list of str, optional
-            Task ids of activities that keep their planned start.
+            Task ids of activities that keep their planned start.  Only
+            activities already in the plan can be pinned (not
+            ``new_activities``); a pin on work already started or finished is
+            ignored and reported under ``pins_ignored``.
         sequence : {'plan_of_record', 'reoptimize'}, optional
             Dispatch order of the remaining work (default
             ``'plan_of_record'``; see above).
         priority_rule : str, optional
-            Priority rule for ``sequence='reoptimize'``; ignored otherwise.
+            Priority rule for ``sequence='reoptimize'`` when no external
+            priorities are set; ignored otherwise.
 
         Returns
         -------
@@ -3231,21 +3315,37 @@ class Pert:
             Same dict as ``calculateScheduleWithResources()``, plus
             ``'replan_time_hours'`` and ``'changes'``: ``freeze_hours``;
             ``kept`` and ``not_kept`` (the frozen and pinned activities that
-            did or did not keep their planned start, with the reason);
-            ``moved`` (every activity that had not started, with its old and
-            new start in hours and the shift, for those whose start changed);
-            ``n_moved``; ``finish_before_hours`` and ``finish_after_hours``.
+            did or did not keep their planned start, with the reason; START
+            and END are never listed); ``pins_ignored`` (pins on work already
+            started or finished); ``moved`` (every activity that had not
+            started, with its old and new start in hours and the shift, for
+            those whose start changed); ``n_moved``; ``added`` (the new
+            activities, with their start; ``None`` if not scheduled);
+            ``unscheduled`` (activities that did not start, so
+            ``finish_after_hours`` leaves them out) and ``complete``;
+            ``finish_before_hours`` and ``finish_after_hours``; ``sequence``,
+            ``sequence_requested`` and ``sequence_note``.
 
         Raises
         ------
         ValueError
-            If pools or ``startTime`` are not set, or if a resource / equipment
-            update specifies ``from_hour < 0``.
+            If pools or ``startTime`` are not set, if ``sequence`` or
+            ``freeze_hours`` is invalid, or if a resource / equipment update
+            specifies ``from_hour < 0``.
+        TypeError
+            If ``pinned`` is a string rather than a list.
+        KeyError
+            If ``pinned`` names an activity that is not in the plan.
         RuntimeError
             If called before any scheduling run has been performed.
         """
         if sequence not in REPLAN_SEQUENCES:
             raise ValueError(f"sequence must be one of {REPLAN_SEQUENCES}, got {sequence!r}")
+        if isinstance(pinned, str):
+            raise TypeError(f"pinned must be a list of task ids, not the string {pinned!r}")
+        if sequence == 'reoptimize' and priority_rule and self.priorities:
+            logger.warning("replan: external priorities are set, so they rank the remaining "
+                           "work and priority_rule=%r is ignored", priority_rule)
         args = dict(new_activities=new_activities, predecessor_wiring=predecessor_wiring,
                     resource_updates=resource_updates, equipment_updates=equipment_updates,
                     duration_overrides=duration_overrides, sgs=sgs,
@@ -3254,30 +3354,41 @@ class Pert:
         used, note = sequence, None
         if sequence == 'plan_of_record' and self._replan_can_drop_work():
             # Keeping the old order can cost work with a deadline once a
-            # change makes that order infeasible (its slack is not seen).  Try
-            # it on a copy first and fall back to re-optimizing if that
-            # completes more work or misses fewer windows.
-            trial = copy.deepcopy(self)._replan_once(
-                current_time_hours, sequence='plan_of_record', **copy.deepcopy(args))
-            problem = _replan_problem(trial)
+            # change makes that order infeasible (its slack is not seen).  Run
+            # it on this plan, keeping a copy of the plan as it was, and fall
+            # back to re-optimizing the copy if that completes more work or
+            # misses fewer windows.
+            before = copy.deepcopy(self)
+            spare_args = copy.deepcopy(args)
+            result = self._replan_once(current_time_hours, sequence='plan_of_record', **args)
+            problem = _replan_problem(result)
             if problem:
-                alt = copy.deepcopy(self)._replan_once(
-                    current_time_hours, sequence='reoptimize', **copy.deepcopy(args))
-                if _replan_score(alt) > _replan_score(trial):
-                    used = 'reoptimize'
+                alt = before._replan_once(current_time_hours, sequence='reoptimize',
+                                          **spare_args)
+                if _replan_score(alt) > _replan_score(result):
+                    used, result = 'reoptimize', alt
+                    self.__dict__ = before.__dict__       # adopt the re-optimized copy
                     note = (f"The plan-of-record order {problem}; the remaining work "
                             "was re-optimized instead.")
                 else:
                     note = (f"The plan-of-record order {problem}; re-optimizing does "
                             "not do better, so the plan-of-record order was kept.")
-        result = self._replan_once(current_time_hours, sequence=used, **args)
+        else:
+            result = self._replan_once(current_time_hours, sequence=used, **args)
         result['changes'].update(sequence=used, sequence_requested=sequence,
                                  sequence_note=note)
         return result
 
     def _replan_can_drop_work(self) -> bool:
-        """Whether a dispatch order can leave work unscheduled: a deadline
-        window, a dose budget or a consumable that can run out."""
+        """
+        Whether a dispatch order can leave work unscheduled.
+
+        Returns
+        -------
+        bool
+            True when the plan has a deadline window, a dose budget or a
+            consumable that can run out.
+        """
         if getattr(self, 'dose_trackers', None):
             return True
         consumables = getattr(self, 'consumable_pool', None)
@@ -3301,7 +3412,24 @@ class Pert:
         sequence: str = 'plan_of_record',
         priority_rule: str = '',
     ) -> dict:
-        """One replan pass with a fixed ``sequence`` (see :meth:`replan`)."""
+        """
+        One replan pass with a fixed ``sequence``.
+
+        Parameters
+        ----------
+        current_time_hours : float
+            The replan time.
+        new_activities, predecessor_wiring, resource_updates, equipment_updates,
+        duration_overrides, sgs, max_time_hours, freeze_hours, pinned,
+        sequence, priority_rule
+            As for :meth:`replan`; ``sequence`` is used as given (no fallback).
+
+        Returns
+        -------
+        dict
+            The :meth:`replan` result, without the ``sequence`` entries of
+            ``changes``.
+        """
         if not self.startTime:
             raise ValueError("startTime must be set before replanning")
         if not self.crew_pool or not self.equipment_pool or not self.location_pool:
@@ -3411,9 +3539,14 @@ class Pert:
         # A pinned activity keeps its start only if the work leading to it
         # keeps its start too, so its not-yet-started predecessors are held
         # with it.
+        pins_ignored = []
         for name in pinned:
             act = self.task_to_activity[name]
             if not _not_started(act):
+                why = ('it has no start in the current plan' if name not in old_start
+                       else 'it has already started or finished')
+                pins_ignored.append({'task_id': name, 'why': why})
+                logger.info("replan: pin on %s ignored: %s", name, why)
                 continue
             commit[act] = 'pinned'
             stack = list(self.backwardDict.get(act, []))
@@ -3467,6 +3600,11 @@ class Pert:
 
         result['changes'] = self._replan_changes(
             current_time_hours, old_start, old_finish, freeze_hours)
+        result['changes']['pins_ignored'] = pins_ignored
+        for item in result['changes']['not_kept']:
+            if item['reason'] == 'pinned':
+                logger.warning("replan: pinned %s cannot keep its planned start: %s",
+                               item['task_id'], item['why'])
         return result
 
     def compare_replans(self, current_time_hours: float, alternatives: list = None, *,
@@ -3496,7 +3634,9 @@ class Pert:
             shows what the pins cost.
         shift_hours : float, optional
             Shift length (default 12 h): the default frozen window and the
-            span of the "next shift" / "following shift" counts.
+            span of the "next shift" / "following shift" counts, which are
+            rolling windows from ``current_time_hours``, not the calendar's
+            shift changes.
         pinned : list of str, optional
             Activities that keep their planned start in every alternative
             that does not set its own ``pinned``.
@@ -3514,7 +3654,9 @@ class Pert:
             ``freeze_hours``, ``pinned`` and ``sequence`` to pass to
             :meth:`replan`),
             ``finish_hours``, ``finish_change_hours`` (against the current
-            plan), ``n_completed`` / ``n_activities``, ``n_moved``,
+            plan; both leave out work that was not scheduled, so check
+            ``complete`` before preferring a shorter finish),
+            ``complete``, ``n_completed`` / ``n_activities``, ``n_moved``,
             ``n_moved_next_shift`` and ``n_moved_following_shift`` (moved
             activities that were planned to start in the next shift or the one
             after), ``largest_move_hours``, ``total_move_hours`` (sum of the
@@ -3561,6 +3703,7 @@ class Pert:
                 'settings': settings,
                 'finish_hours': ch['finish_after_hours'],
                 'finish_change_hours': ch['finish_after_hours'] - ch['finish_before_hours'],
+                'complete': ch['complete'],
                 'n_completed': res.get('n_completed'),
                 'n_activities': res.get('n_activities'),
                 'n_moved': ch['n_moved'],
@@ -3580,15 +3723,38 @@ class Pert:
 
     def _replan_changes(self, current_time_hours: float, old_start: dict,
                         old_finish: float, freeze_hours: float) -> dict:
-        """What a replan changed: kept / not-kept commitments and moved starts."""
+        """
+        What a replan changed.
+
+        Parameters
+        ----------
+        current_time_hours : float
+            The replan time; work planned before it is not reported as moved.
+        old_start : dict
+            ``{task_id: planned start hours}`` of the plan being replaced.
+        old_finish : float
+            Its finish (hours).
+        freeze_hours : float
+            The frozen window used.
+
+        Returns
+        -------
+        dict
+            The ``changes`` report described in :meth:`replan`.
+        """
         tol = 1e-3   # hours (3.6 s): below the scheduler's time resolution
-        moved = []
+        moved, added, unscheduled = [], [], []
         finish = 0.0
         for act in self.forwardDict:
             st, et = act.returnAbsTimes()
             if et is not None:
                 finish = max(finish, (et - self.startTime).total_seconds() / 3600.0)
+            if st is None:
+                unscheduled.append(act.name)
             old = old_start.get(act.name)
+            if act.name not in old_start and act.name.upper() not in ('START', 'END'):
+                added.append({'task_id': act.name, 'new_start_hours': None if st is None
+                              else (st - self.startTime).total_seconds() / 3600.0})
             if old is None or old < current_time_hours or act.name.upper() in ('START', 'END'):
                 continue
             new = None if st is None else (st - self.startTime).total_seconds() / 3600.0
@@ -3598,12 +3764,20 @@ class Pert:
                               'shift_hours': None if new is None else new - old})
         moved.sort(key=lambda m: (m['old_start_hours'], m['task_id']))
         commitments = getattr(self, '_replan_commitments', None) or {'kept': [], 'not_kept': []}
+
+        def _listed(items):
+            # START / END are held with the window too, but are not work.
+            return [c for c in items if c['task_id'].upper() not in ('START', 'END')]
+
         return {
             'freeze_hours': freeze_hours,
-            'kept': list(commitments['kept']),
-            'not_kept': list(commitments['not_kept']),
+            'kept': _listed(commitments['kept']),
+            'not_kept': _listed(commitments['not_kept']),
             'moved': moved,
             'n_moved': len(moved),
+            'added': sorted(added, key=lambda a: a['task_id']),
+            'unscheduled': sorted(unscheduled),
+            'complete': not unscheduled,
             'finish_before_hours': old_finish,
             'finish_after_hours': finish,
         }

@@ -241,8 +241,10 @@ Scenario updates, multi-mode, and replanning
   remaining activities are rescheduled. Two options limit how much of the plan
   moves:
 
-  - ``freeze_hours`` keeps the next shift as briefed. Every activity planned
-    to start within that many hours keeps its planned start, and no other
+  - ``freeze_hours`` keeps the next shift as briefed. The "next shift" is a
+    rolling window from the replan time, not the calendar's shift changes.
+    Every activity planned to start within that many hours keeps its planned
+    start, and no other
     activity, including a new one, starts before the window ends. Work that
     was planned inside the window but cannot keep its start is not held back:
     it starts as soon as its predecessors and resources allow. The window
@@ -251,7 +253,10 @@ Scenario updates, multi-mode, and replanning
   - ``pinned`` lists activities that keep their planned start wherever it is,
     for example because a vendor crew is booked. The not-yet-started work
     leading to a pinned activity keeps its planned start too, since the pin
-    cannot hold otherwise; other work may still start earlier.
+    cannot hold otherwise; other work may still start earlier. Only
+    activities already in the plan can be pinned. A pin that cannot hold is
+    logged as a warning, and a pin on work already started is reported under
+    ``changes['pins_ignored']``.
 
   Kept activities reserve their crews, equipment, and location from their
   planned start, and hold their plant system states over their planned
@@ -263,8 +268,11 @@ Scenario updates, multi-mode, and replanning
   with the rest. Activities with the same planned start are decided in
   precedence order, so a zero-duration milestone does not make its successor
   lose its start. The result's ``changes`` entry lists the activities
-  that were kept and not kept, with the reason, and every activity whose start
-  moved, with the old and new start.
+  that were kept and not kept, with the reason, every activity whose start
+  moved, with the old and new start, the new activities (``added``), and the
+  activities left unscheduled (``unscheduled``, with ``complete`` false). The
+  finish leaves unscheduled work out, so check ``complete`` before comparing
+  finishes.
 
   ``sequence`` sets the order of the remaining work. With
   ``'plan_of_record'`` (**default**) it keeps the order of the plan being
@@ -272,17 +280,23 @@ Scenario updates, multi-mode, and replanning
   changes then gives the plan back, and a change only moves the work it
   affects. This holds for the strategies that start work in priority order
   (``max_use_res_ranked`` and ``first``). With ``'reoptimize'`` the remaining
-  work is ranked again by ``priority_rule``, which can find an earlier finish
-  but can also move work that no change touched. Keeping the old order does not
+  work is ranked again, by the external priorities when they are set and by
+  ``priority_rule`` otherwise, which can find an earlier finish but can also
+  move work that no change touched. ``'reoptimize'`` is what ``replan`` did
+  before this option existed: pass it to get the earlier behaviour. Keeping the old order does not
   see how much slack an activity has left before a time window closes, so when
   a change makes the old order miss a window or leave work unscheduled, the
   replan re-optimizes instead if that does better, and says so in
-  ``changes['sequence_note']``.
+  ``changes['sequence_note']``. To compare the two, a plan with deadline
+  windows, dose budgets, or consumables is copied before replanning; when the
+  re-optimized copy is adopted, the plan's activity objects are copies, so
+  look activities up by name afterwards.
 - **compare_replans(current_time_hours, alternatives=None, shift_hours=12,
   pinned=None, ...)**: run several replan settings on copies of the plan and
   return one row per setting: the finish and its change, how many activities
-  move in the next shift and the one after, the largest and the total move, and how many
-  frozen or pinned activities were kept. By default it compares *next shift
+  move in the next shift and the one after, the largest and the total move, how
+  many frozen or pinned activities were kept, and whether all the work was
+  scheduled (``complete``). By default it compares *next shift
   fixed*, *next shift free*, and *next shift free, re-optimized*, plus *next
   shift free, no pins* when pins are given, which shows what the pins cost. The plan itself is not changed; the
   chosen row's ``settings`` are passed to ``replan``.
