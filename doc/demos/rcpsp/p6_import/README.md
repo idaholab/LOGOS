@@ -35,12 +35,22 @@ plan is still written), and 2 when the file can't be converted at all.
     after the role)
   - crew and equipment limits over time (`RSRCRATE`, `ROLELIMIT`)
   - date constraints, which become time windows
-  - project dates and hours per day
+  - project dates
 
   Level-of-effort and WBS-summary activities are left out.
 - **Mid-outage exports** (`--duration-basis remaining`) become a re-plan from
   the P6 data date. Finished work is left out, work in progress keeps its
-  remaining duration, and nothing starts before the data date.
+  remaining duration, and nothing starts before the data date. Hours the
+  supplement or P6 user fields give from the first outage day (work windows,
+  restock deliveries) move to the data-date day, windows already closed are
+  dropped, and consumable stock takes off what finished and in-progress work
+  used.
+- **Calendars** (`--calendar`): P6 durations and lags are working hours on
+  each activity's calendar, while PRISM runs work around the clock.
+  `continuous` (the default) keeps the P6 hours, so work on a 5-day, 8-hour
+  calendar finishes sooner than in P6. `elapsed` stretches durations and lags
+  by 168 / the calendar's hours per week, spreading the work evenly over the
+  week. Either way, activities on calendars shorter than 24 x 7 are reported.
 - **Schema check:** the plan is checked against `outage_schema.json` by
   default, and every violation is a report error. `--no-validate` (or
   `validate=False`) skips the check.
@@ -66,8 +76,9 @@ Each one is reported when it applies.
   finish-to-start by default, which can only make the plan longer.
   `--non-fs-links drop` leaves them out; `error` refuses them. Negative lags
   (leads) become zero.
-- Activities on calendars other than the project's are scheduled as if they
-  were on the project calendar.
+- Calendars are approximated: work runs around the clock, either for the P6
+  working hours or stretched to elapsed time (see **Calendars**). Which hours
+  and days are worked, and holidays, are not modelled.
 - Milestones get a small positive duration (0.001 h by default), because the
   plan format needs one.
 - Not read yet: shift-based limits, resource calendars, expected-finish dates

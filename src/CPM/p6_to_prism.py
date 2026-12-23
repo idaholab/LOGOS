@@ -43,7 +43,11 @@ What is converted from standard P6
   target end date.
 * Date constraints (``cstr_type`` / ``cstr_type2``) → time windows in hours
   from the outage start.
-* Project dates and the project calendar's hours per day → ``outage``.
+* Project dates → ``outage``.  P6 calendars are not copied to
+  ``working_hours_per_day`` (PRISM gates work to that many hours from
+  midnight); work runs around the clock and ``calendar`` says whether P6
+  working hours are kept or stretched to elapsed time.  Activities on
+  calendars shorter than 24 x 7 are reported either way.
 
 Mid-outage exports
 ------------------
@@ -51,7 +55,13 @@ With ``duration_basis='remaining'`` the plan is a re-plan from the P6 data
 date (``PROJECT.last_recalc_date``, never earlier than the planned start):
 finished activities and their links are left out, activities in progress keep
 their remaining duration, nothing starts before the data date, and constraint
-dates are measured from it.  Out-of-sequence progress is reported.
+dates are measured from it.  The plan starts on the data-date day, so hours
+given from the first outage day (supplement task-override windows and restock
+deliveries, P6 user-field windows) are moved back by the days that have
+passed; windows already closed are dropped.  Consumable stock adds the
+deliveries already made and takes off what finished and in-progress work used
+(``TASKRSRC`` actual quantities, else target minus remaining).  Everything
+moved, dropped or used up is reported.  Out-of-sequence progress is reported.
 
 The report
 ----------
@@ -95,6 +105,7 @@ PathLike = Union[str, Path]
 
 NON_FS_POLICIES = ("fs", "drop", "error")
 DURATION_BASES = ("planned", "remaining")
+CALENDAR_MODES = ("continuous", "elapsed")
 HOLD_POINT_TYPES = ("NRC", "QA", "Engineering", "Operations")
 DEFAULT_MILESTONE_HOURS = 0.001
 DEFAULT_EXCLUDED_TASK_TYPES = ("TT_LOE", "TT_WBS")
@@ -394,6 +405,7 @@ def convert_xer(
     project: Optional[str] = None,
     non_fs_links: str = "fs",
     duration_basis: str = "planned",
+    calendar: str = "continuous",
     milestone_hours: float = DEFAULT_MILESTONE_HOURS,
     add_start_end: bool = True,
     validate: bool = True,
@@ -415,6 +427,16 @@ def convert_xer(
     duration_basis : {'planned', 'remaining'}
         ``'planned'`` (default) uses each activity's planned duration;
         ``'remaining'`` uses the remaining duration, for a mid-outage export.
+    calendar : {'continuous', 'elapsed'}
+        P6 durations and lags are working hours on the activity's calendar;
+        PRISM runs work around the clock (``working_hours_per_day`` 24, since
+        a shorter day would gate work from midnight).  ``'continuous'``
+        (default) keeps the P6 hours, so work on a calendar shorter than 24 h
+        a day, 7 days a week, finishes sooner than in P6; it is reported.
+        ``'elapsed'`` stretches each duration and lag by its calendar's
+        ``168 / week_hr_cnt`` (or ``24 / day_hr_cnt``), spreading the work
+        evenly over the week; also reported.  A supplement
+        ``outage.working_hours_per_day`` is written as given.
     milestone_hours : float
         Duration given to milestones and zero-length activities, which the
         plan format does not allow (default 0.001 h).
@@ -432,6 +454,8 @@ def convert_xer(
         raise ValueError(f"non_fs_links must be one of {NON_FS_POLICIES}")
     if duration_basis not in DURATION_BASES:
         raise ValueError(f"duration_basis must be one of {DURATION_BASES}")
+    if calendar not in CALENDAR_MODES:
+        raise ValueError(f"calendar must be one of {CALENDAR_MODES}")
     if not (isinstance(milestone_hours, (int, float)) and milestone_hours > 0):
         raise ValueError("milestone_hours must be > 0")
 
@@ -484,8 +508,22 @@ def convert_xer(
     # ── Calendars, outage dates ──────────────────────────────────────────
     calendars = {c.get("clndr_id"): c for c in _rows(tables, "calendar")}
 
-    def day_hours(clndr_id: Optional[str]) -> Optional[float]:
-        return _num((calendars.get(clndr_id) or {}).get("day_hr_cnt"))
+    def calendar_factor(clndr_id: Optional[str]) -> float:
+        """Elapsed hours per working hour on a calendar (1 for 24 x 7 or unknown)."""
+        cal = calendars.get(clndr_id) or {}
+        week, day = _num(cal.get("week_hr_cnt")), _num(cal.get("day_hr_cnt"))
+        if week and week > 0:
+            return max(1.0, 168.0 / week)
+        if day and day > 0:
+            return max(1.0, 24.0 / day)
+        return 1.0
+
+    def calendar_label(clndr_id: Optional[str]) -> str:
+        cal = calendars.get(clndr_id) or {}
+        parts = [f"{_tidy(_num(cal.get(k)))} h/{unit}" for k, unit in
+                 (("day_hr_cnt", "day"), ("week_hr_cnt", "week")) if _num(cal.get(k))]
+        name = cal.get("clndr_name") or clndr_id
+        return f"{name} ({', '.join(parts)})" if parts else str(name)
 
     # Supplement outage fields come first, so every hour below is measured
     # from the date actually written to the plan.
@@ -493,6 +531,7 @@ def convert_xer(
     replan = duration_basis == "remaining"
     data_date = _parse_dt(proj.get("last_recalc_date"))
     start_dt = _parse_dt(outage_extra.get("start_date")) or _parse_dt(proj.get("plan_start_date"))
+    first_start = start_dt                 # the start that supplement and user-field hours count from
     if replan:
         if data_date is None:
             raise ConversionError("duration_basis='remaining' needs the P6 data date "
@@ -513,18 +552,28 @@ def convert_xer(
                    "on the earliest activity start.")
     origin = datetime.combine(start_dt.date(), datetime.min.time())
     replan_offset = (data_date - origin).total_seconds() / 3600.0 if replan else 0.0
+    # A re-plan moves the origin to the data-date day.  Hours that the supplement
+    # and the P6 user fields give from the outage start still count from the
+    # first day, so they are moved back by this much (see ``_rebase_hours``).
+    first_origin = (datetime.combine(first_start.date(), datetime.min.time())
+                    if first_start else origin)
+    origin_shift = max(0.0, (origin - first_origin).total_seconds() / 3600.0) if replan else 0.0
+    rebase = _Rebase(origin_shift, replan_offset)
     end_dt = (_parse_dt(outage_extra.get("target_end_date")) or _parse_dt(proj.get("plan_end_date"))
               or _parse_dt(proj.get("scd_end_date")))
     end_date: Optional[date] = end_dt.date() if end_dt else None
 
+    # PRISM's working day is a single shift from midnight, which P6 calendars
+    # do not match: work runs around the clock and the calendar is handled
+    # through the durations (``calendar``).  Only a supplement sets it.
     hours_per_day = _num(outage_extra.get("working_hours_per_day"))
     if hours_per_day is None:
-        hours_per_day = day_hours(proj.get("clndr_id"))
-    if hours_per_day is None:
         hours_per_day = 24.0
-        report.add("warning", "calendar", "The project calendar has no hours per day "
-                   "(CALENDAR.day_hr_cnt); 24 h/day assumed.")
+    else:
+        report.add("info", "calendar", f"working_hours_per_day {_tidy(hours_per_day)} from the "
+                   "supplement (PRISM gates work to that many hours from midnight each day).")
     hours_per_day = max(1.0, min(24.0, hours_per_day))
+    project_calendar = proj.get("clndr_id")
 
     outage: JsonDict = {
         "outage_id": outage_id,
@@ -601,7 +650,9 @@ def convert_xer(
     tasks: Dict[str, JsonDict] = {}
     durations: Dict[str, float] = {}
     milestones, zero_length, in_progress, complete, duplicates = [], [], [], [], []
-    other_calendars: Dict[str, List[str]] = defaultdict(list)
+    short_calendars: Dict[str, List[str]] = defaultdict(list)    # label -> activities
+    factor_of: Dict[str, float] = {}                              # activity -> calendar factor
+    calendar_factor_by_label: Dict[str, float] = {}
     constraint_notes: Dict[str, List[str]] = defaultdict(list)
     bad_values: List[str] = []
     bad_holds: List[str] = []
@@ -639,13 +690,16 @@ def convert_xer(
             hours = 0.0
         elif hours <= 0:
             zero_length.append(code)
+        clndr = row.get("clndr_id") or project_calendar
+        factor = calendar_factor(clndr)
+        factor_of[code] = factor
+        if factor > 1.0 + 1e-9 and hours > 0:
+            short_calendars[calendar_label(clndr)].append(code)
+            calendar_factor_by_label[calendar_label(clndr)] = factor
+        durations[code] = hours if hours > 0 else float(milestone_hours)   # working hours
+        if calendar == "elapsed" and hours > 0:
+            hours *= factor
         duration = hours if hours > 0 else float(milestone_hours)
-        durations[code] = duration
-
-        task_hpd = day_hours(row.get("clndr_id"))
-        if task_hpd is not None and abs(task_hpd - hours_per_day) > 1e-6:
-            name = (calendars.get(row.get("clndr_id")) or {}).get("clndr_name") or row.get("clndr_id")
-            other_calendars[f"{name} ({_tidy(task_hpd)} h/day)"].append(code)
 
         task: JsonDict = {
             "task_id": code,
@@ -688,6 +742,10 @@ def convert_xer(
                     hold_points.append(code)
             elif fld == "location_id":
                 task["location_id"] = value
+            elif fld == "time_windows" and rebase.shift:
+                windows = rebase.windows(value, code, f"user field {site.task_udfs[fld]}")
+                if windows:
+                    optional[fld] = windows
             else:
                 optional[fld] = value
         if site.wbs_group is not None:
@@ -767,11 +825,17 @@ def convert_xer(
                            in_progress)
             if complete:
                 report.add("info", "status", "Finished activities left out, with their links.", complete)
-    for cal, ids in other_calendars.items():
-        report.add("warning", "calendar",
-                   f"Activities on calendar {cal}: P6 durations and lags are working hours on that "
-                   f"calendar, but PRISM schedules all work on {_tidy(hours_per_day)} h/day, so these "
-                   "may finish sooner than in P6.", ids)
+    for cal, ids in short_calendars.items():
+        if calendar == "elapsed":
+            report.add("warning", "calendar",
+                       f"Activities on calendar {cal}: durations and lags stretched to elapsed time "
+                       f"(x{_tidy(round(calendar_factor_by_label[cal], 4))}), spreading the work "
+                       "evenly over the week; which hours and days are worked is not modelled.", ids)
+        else:
+            report.add("warning", "calendar",
+                       f"Activities on calendar {cal}: P6 durations and lags are working hours on "
+                       "that calendar, but PRISM runs work around the clock, so these finish sooner "
+                       "than in P6 (calendar='elapsed' stretches them to elapsed time).", ids)
     for note, ids in constraint_notes.items():
         report.add("warning" if "ignored" in note or "treated" in note else "info",
                    "constraints", note + ".", ids)
@@ -809,6 +873,8 @@ def convert_xer(
 
     demand: Dict[Tuple[str, str], float] = defaultdict(float)
     used: Dict[Tuple[str, str], str] = {}          # pool → category
+    consumed: Dict[str, float] = defaultdict(float)        # re-plan: item → used so far
+    consumed_by: Dict[str, List[str]] = defaultdict(list)
     only_excluded: set = set()
     rounded: List[str] = []
     merged: List[str] = []
@@ -819,9 +885,10 @@ def convert_xer(
             if pool is not None:
                 only_excluded.add(pool)
             continue
-        if p6_task not in p6_to_id:
-            continue                    # another project, or finished in a re-plan
-        code = p6_to_id[p6_task]
+        finished = p6_task in finished_p6
+        if p6_task not in p6_to_id and not finished:
+            continue                    # another project
+        code = p6_to_id.get(p6_task) or finished_p6[p6_task]
         if pool is None:
             unknown_rsrc.append(f"{code}:(no resource or role)")
             continue
@@ -844,10 +911,19 @@ def convert_xer(
         if cat == "ignore":
             continue
         name = pool_name(pool)
+        if replan and cat == "consumable":
+            spent = _spent_qty(a, finished)
+            if spent > 0:
+                consumed[name] += spent
+                consumed_by[name].append(code)
+        if finished:
+            continue                    # finished in a re-plan: only what it used counts
         task = tasks[code]
         if cat == "consumable":
-            qty_keys = ("remain_qty", "target_qty") if replan else ("target_qty", "remain_qty")
-            qty = next((q for q in (_num(a.get(k)) for k in qty_keys) if q), 0.0)
+            if replan and _num(a.get("remain_qty")) is not None:
+                qty = _num(a.get("remain_qty"))       # what is still to be used
+            else:
+                qty = next((q for q in (_num(a.get(k)) for k in ("target_qty", "remain_qty")) if q), 0.0)
             if qty <= 0:
                 continue
             entry = {"item_id": name, "quantity_needed": _count(qty, name, code, rounded)}
@@ -1012,6 +1088,8 @@ def convert_xer(
             out_of_sequence.append(f"{pred}->{succ}")
         ltype = _code(lk.get("pred_type"), "PR_") or "FS"
         lag = _num(lk.get("lag_hr_cnt")) or 0.0
+        if calendar == "elapsed" and lag > 0:
+            lag *= factor_of.get(pred, 1.0)          # P6's default lag calendar: the predecessor's
         label = f"{pred}->{succ} {ltype}{'+' if lag >= 0 else ''}{_tidy(lag)}h"
         if ltype != "FS":
             if non_fs_links == "drop":
@@ -1077,14 +1155,6 @@ def convert_xer(
             report.add("info", "activities", f"Added {' and '.join(added)} milestones "
                        f"({_tidy(milestone_hours)} h) linked to the first / last activities.", added)
 
-    # ── Re-plan: nothing starts before the data date ─────────────────────
-    if replan and replan_offset > 0:
-        has_pred = {s if isinstance(s, str) else s["task_id"] for t in tasks.values() for s in t["successors"]}
-        for tid, t in tasks.items():
-            if tid not in has_pred:
-                t["window_earliest_start_hours"] = _tidy(max(float(t.get("window_earliest_start_hours") or 0),
-                                                             replan_offset))
-
     # ── Supplement: task overrides, plant lists ──────────────────────────
     overrides = extra.get("task_overrides", {})
     stray = sorted(set(overrides) - set(tasks))
@@ -1092,7 +1162,20 @@ def convert_xer(
         report.add("warning", "supplement", "Task overrides for activities not in the export.", stray)
     for tid, fields in overrides.items():
         if tid in tasks:
-            tasks[tid].update(copy.deepcopy(fields))
+            fields = copy.deepcopy(fields)
+            if rebase.shift:
+                rebase.task_fields(fields, tid)
+            tasks[tid].update(fields)
+
+    # ── Re-plan: nothing starts before the data date ─────────────────────
+    if replan and replan_offset > 0:
+        has_pred = {s if isinstance(s, str) else s["task_id"] for t in tasks.values() for s in t["successors"]}
+        for tid, t in tasks.items():
+            if tid not in has_pred:
+                t["window_earliest_start_hours"] = _tidy(max(float(t.get("window_earliest_start_hours") or 0),
+                                                             replan_offset))
+                for w in t.get("time_windows") or []:
+                    w["earliest"] = _tidy(max(float(w["earliest"]), replan_offset))
 
     plan: JsonDict = {
         "outage": outage,
@@ -1104,6 +1187,9 @@ def convert_xer(
     for key in ("consumables", "plant_systems", "safety_functions"):
         if key in extra:
             plan[key] = copy.deepcopy(extra[key])
+    if replan and (plan.get("consumables") or consumed):
+        _replan_stock(plan.get("consumables", []), consumed, consumed_by, rebase, report)
+    rebase.report(report)
 
     _check_references(plan, report)
     if validate:
@@ -1122,6 +1208,118 @@ def _milestone(task_id: str, description: str, hours: float) -> JsonDict:
     return {"task_id": task_id, "description": description, "duration": float(hours),
             "successors": [], "location_id": None, "is_hold_point": False, "hold_point_type": None,
             "blocks_tasks": [], "required_resources": [], "required_equipment": []}
+
+
+class _Rebase:
+    """Move hours given from the first outage day to a re-plan's data-date day.
+
+    Supplement hours (task-override windows, restock deliveries) and P6 user
+    field windows count from the outage start the planner had in mind; a
+    re-plan's plan starts on the data-date day, ``shift`` hours later.  Hours
+    are moved back by ``shift`` and clamped at 0; a window that closes before
+    work can start again (``offset``, the data date's hour) is dropped.
+    Everything moved or dropped is reported.
+    """
+
+    def __init__(self, shift: float, offset: float):
+        self.shift, self.offset = shift, offset
+        self.moved: List[str] = []
+        self.closed: Dict[str, List[str]] = defaultdict(list)
+
+    def hour(self, h: float) -> float:
+        return max(0.0, float(h) - self.shift)
+
+    def windows(self, windows: List[JsonDict], code: str, source: str) -> List[JsonDict]:
+        out = []
+        for w in windows:
+            latest = float(w["latest"]) - self.shift
+            if latest <= self.offset:
+                self.closed[f"{source}: window closed before the data date; dropped"].append(code)
+                continue
+            out.append({**w, "earliest": _tidy(self.hour(w["earliest"])), "latest": _tidy(latest)})
+        if windows and not out:
+            self.closed[f"{source}: every window closed before the data date; the activity is left "
+                        "without one (it cannot meet any of them)"].append(code)
+        self.moved.append(code)
+        return out
+
+    def task_fields(self, fields: JsonDict, code: str) -> None:
+        """Rebase the hour fields of one task override, in place."""
+        if fields.get("time_windows"):
+            fields["time_windows"] = self.windows(fields["time_windows"], code, "task override")
+        if fields.get("window_earliest_start_hours") is not None:
+            fields["window_earliest_start_hours"] = _tidy(self.hour(fields["window_earliest_start_hours"]))
+            self.moved.append(code)
+        if fields.get("window_latest_finish_hours") is not None:
+            lf = float(fields["window_latest_finish_hours"]) - self.shift
+            if lf <= self.offset:
+                self.closed["task override: finish-by hour already past at the data date; "
+                            "dropped"].append(code)
+                fields.pop("window_latest_finish_hours")
+            else:
+                fields["window_latest_finish_hours"] = _tidy(lf)
+            self.moved.append(code)
+
+    def report(self, report: "ConversionReport") -> None:
+        if self.moved:
+            report.add("info", "status", f"Re-plan: hours from the supplement and P6 user fields "
+                       f"moved back {_tidy(self.shift)} h to the data-date day.",
+                       sorted(set(self.moved)))
+        for msg, ids in self.closed.items():
+            report.add("warning", "status", f"Re-plan, {msg}.", ids)
+
+
+def _spent_qty(a: JsonDict, finished: bool) -> float:
+    """Quantity of one TASKRSRC row already used at the data date."""
+    actual = sum(q for q in (_num(a.get(k)) for k in ("act_reg_qty", "act_ot_qty")) if q)
+    if actual > 0:
+        return actual
+    target, remain = _num(a.get("target_qty")), _num(a.get("remain_qty"))
+    if finished:
+        return target or 0.0
+    if target is not None and remain is not None:
+        return max(0.0, target - remain)
+    return 0.0
+
+
+# Stock left when what finished work used exceeds what was there: the schema
+# needs a positive amount, so a token one that no activity can draw on.
+_EXHAUSTED_STOCK = 1e-6
+
+
+def _replan_stock(items: List[JsonDict], consumed: Dict[str, float],
+                  consumed_by: Dict[str, List[str]], rebase: "_Rebase",
+                  report: "ConversionReport") -> None:
+    """Re-plan stock: deliveries already made are added, what work used is taken off,
+    later deliveries move to the data-date day."""
+    for item in items:
+        iid = item.get("item_id")
+        stock = float(item.get("total_quantity") or 0)
+        arrived, later = 0.0, []
+        for r in item.get("restocks") or []:
+            h = float(r["delivery_hour"]) - rebase.shift
+            if h < rebase.offset:
+                arrived += float(r["quantity"])
+            else:
+                later.append({**r, "delivery_hour": _tidy(h)})
+        if "restocks" in item:
+            item["restocks"] = later
+        used = consumed.get(iid, 0.0)
+        left = stock + arrived - used
+        if arrived or used:
+            report.add("info", "status", f"Re-plan stock of {iid}: {_tidy(stock)} + {_tidy(arrived)} "
+                       f"delivered - {_tidy(used)} used so far = {_tidy(max(left, 0))}.",
+                       consumed_by.get(iid, []))
+        if left <= 0:
+            report.add("warning", "status", f"Re-plan stock of {iid} is used up at the data date"
+                       + (f" ({_tidy(-left)} more used than was there)" if left < 0 else "")
+                       + "; written as a token amount, so only later deliveries can be drawn on.",
+                       consumed_by.get(iid, []))
+            left = _EXHAUSTED_STOCK
+        item["total_quantity"] = _tidy(left)
+    for iid in sorted(set(consumed) - {i.get("item_id") for i in items}):
+        report.add("warning", "status", f"Re-plan: {_tidy(consumed[iid])} of {iid} used so far, but "
+                   "the supplement gives no stock for it.", consumed_by[iid])
 
 
 def _parse_udf(fld: str, value: Any) -> Any:
@@ -1258,6 +1456,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--project", help="project ID when the file holds several")
     ap.add_argument("--non-fs-links", choices=NON_FS_POLICIES, default="fs")
     ap.add_argument("--duration-basis", choices=DURATION_BASES, default="planned")
+    ap.add_argument("--calendar", choices=CALENDAR_MODES, default="continuous",
+                    help="keep P6 working hours (continuous) or stretch them to elapsed time")
     ap.add_argument("--milestone-hours", type=float, default=DEFAULT_MILESTONE_HOURS)
     ap.add_argument("--no-start-end", action="store_true", help="do not add START/END milestones")
     ap.add_argument("--no-validate", action="store_true", help="do not check the plan against the schema")
@@ -1268,6 +1468,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     try:
         result = convert_xer(args.xer, args.mapping, args.supplement, project=args.project,
                              non_fs_links=args.non_fs_links, duration_basis=args.duration_basis,
+                             calendar=args.calendar,
                              milestone_hours=args.milestone_hours, add_start_end=not args.no_start_end,
                              validate=not args.no_validate, schema=args.schema)
     except (ConversionError, ValueError) as exc:

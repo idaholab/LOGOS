@@ -13,6 +13,8 @@ import importlib.util
 import json
 import logging
 import sys
+from datetime import datetime
+
 import pytest
 
 from conftest import REPO_ROOT, SCHEMA_PATH
@@ -252,9 +254,13 @@ class TestActivities:
         [issue] = _issue(r, "calendar")
         assert issue.items == ["A"] and "Day shift (10 h/day)" in issue.message
 
-    def test_project_hours_per_day(self, tmp_path):
+    def test_a_short_project_calendar_does_not_gate_the_day(self, tmp_path):
+        # PRISM's working day starts at midnight; an 8 h P6 calendar must not become one.
         r = convert_xer(_export(tmp_path, [_task("1", "A", 10)], calendars=[["1", "5x8", "8"]]))
-        assert r.plan["outage"]["working_hours_per_day"] == 8
+        assert r.plan["outage"]["working_hours_per_day"] == 24
+        assert _tasks(r)["A"]["duration"] == 10
+        [issue] = _issue(r, "calendar")
+        assert issue.items == ["A"] and "around the clock" in issue.message
 
     def test_duplicate_ids_are_an_error(self, tmp_path):
         r = convert_xer(_export(tmp_path, [_task("1", "A", 4), _task("2", "A", 2)]))
@@ -264,6 +270,85 @@ class TestActivities:
         r = convert_xer(_export(tmp_path, [_task("1", "A", 4)]))
         assert r.plan["outage"] == {"outage_id": "OUT-1", "start_date": "2025-04-07",
                                     "target_end_date": "2025-04-20", "working_hours_per_day": 24}
+
+
+# ---------------------------------------------------------------------------
+# Calendars
+# ---------------------------------------------------------------------------
+
+CALENDARS = (["clndr_id", "clndr_name", "day_hr_cnt", "week_hr_cnt"],
+             [["1", "24x7", "24", "168"], ["2", "5x8", "8", "40"], ["3", "Day shift", "10", ""]])
+
+
+class TestCalendars:
+    TASKS = [_task("1", "A", 16, clndr="2"), _task("2", "B", 8), _task("3", "C", 12, clndr="3"),
+             _task("4", "M", 0, ttype="TT_Mile", clndr="2")]
+    LINKS = [("1", "2", "PR_FS", "8"), ("2", "3", "PR_FS", "8"), ("3", "4", "PR_FS", "0")]
+
+    def _convert(self, tmp_path, **kw):
+        return convert_xer(_export(tmp_path, self.TASKS, self.LINKS, extra={"CALENDAR": CALENDARS}),
+                           **kw)
+
+    def test_continuous_keeps_the_p6_hours(self, tmp_path):
+        r = self._convert(tmp_path)
+        t = _tasks(r)
+        assert [t[k]["duration"] for k in "ABC"] == [16, 8, 12]
+        assert t["A"]["successors"] == [{"task_id": "B", "lag_hours": 8}]
+        assert r.plan["outage"]["working_hours_per_day"] == 24
+        msgs = {tuple(i.items): i.message for i in _issue(r, "calendar")}
+        assert set(msgs) == {("A",), ("C",)}                               # milestones are not listed
+        assert "5x8 (8 h/day, 40 h/week)" in msgs[("A",)]
+        assert "finish sooner than in P6" in msgs[("C",)]
+
+    def test_elapsed_stretches_durations_and_lags(self, tmp_path):
+        r = self._convert(tmp_path, calendar="elapsed")
+        t = _tasks(r)
+        assert t["A"]["duration"] == pytest.approx(16 * 168 / 40)          # by hours per week
+        assert t["B"]["duration"] == 8                                     # 24 x 7
+        assert t["C"]["duration"] == pytest.approx(12 * 24 / 10)           # by hours per day
+        assert t["M"]["duration"] == pytest.approx(0.001)                  # milestones stay
+        # A lag runs on the predecessor's calendar (P6's default).
+        assert t["A"]["successors"] == [{"task_id": "B", "lag_hours": pytest.approx(8 * 4.2)}]
+        assert t["B"]["successors"] == [{"task_id": "C", "lag_hours": 8}]
+        msgs = {tuple(i.items): i.message for i in _issue(r, "calendar")}
+        assert "x4.2" in msgs[("A",)] and "x2.4" in msgs[("C",)]
+
+    def test_elapsed_keeps_crew_sizes(self, tmp_path):
+        # Crew size from total work divides by working hours, not elapsed hours.
+        for mode in ("continuous", "elapsed"):
+            r = convert_xer(_export(tmp_path, [_task("1", "A", 16, clndr="2")], rsrc=RSRC[:1],
+                                    assign=[["1", "61", "", "32"]], extra={"CALENDAR": CALENDARS}),
+                            calendar=mode)
+            assert _tasks(r)["A"]["required_resources"] == [{"skill_type": "MECH", "crew_count": 2}]
+
+    def test_elapsed_replan_stretches_remaining_hours(self, tmp_path):
+        tasks = [_task("1", "A", 16, clndr="2", status="TK_Active", remain=4)]
+        r = convert_xer(_export(tmp_path, tasks, data_date="2025-04-08 00:00",
+                                extra={"CALENDAR": CALENDARS}),
+                        duration_basis="remaining", calendar="elapsed")
+        assert _tasks(r)["A"]["duration"] == pytest.approx(4 * 4.2)
+
+    def test_a_24x7_plan_reports_nothing(self, tmp_path):
+        tasks = [_task("1", "A", 16), _task("2", "B", 8)]
+        for mode in ("continuous", "elapsed"):
+            r = convert_xer(_export(tmp_path, tasks, extra={"CALENDAR": CALENDARS}), calendar=mode)
+            assert not _issue(r, "calendar") and _tasks(r)["A"]["duration"] == 16
+
+    def test_supplement_hours_per_day_are_written_and_noted(self, tmp_path):
+        r = self._convert(tmp_path, supplement={"outage": {"working_hours_per_day": 10}})
+        assert r.plan["outage"]["working_hours_per_day"] == 10
+        assert _issue(r, "calendar", "from the supplement")
+
+    def test_unknown_mode(self, tmp_path):
+        with pytest.raises(ValueError, match="calendar must be one of"):
+            self._convert(tmp_path, calendar="workdays")
+
+    def test_command_line(self, tmp_path):
+        xer = _export(tmp_path, self.TASKS, self.LINKS, extra={"CALENDAR": CALENDARS})
+        out = tmp_path / "plan.json"
+        main([str(xer), "-o", str(out), "--calendar", "elapsed", "--no-validate"])
+        tasks = {t["task_id"]: t for t in json.loads(out.read_text())["tasks"]}
+        assert tasks["A"]["duration"] == pytest.approx(67.2)
 
 
 # ---------------------------------------------------------------------------
@@ -326,6 +411,139 @@ class TestReplan:
         r = self._replan(tmp_path, supplement={"outage": {"start_date": "2025-04-01"}})
         assert r.plan["outage"]["start_date"] == "2025-04-09"
         assert _issue(r, "supplement", "start_date ignored")
+
+
+def _udf_windows(values):
+    """UDF tables giving activities (by P6 id) a time_windows text field 'TW'."""
+    return {"UDFTYPE": (["udf_type_id", "table_name", "udf_type_label"], [["5", "TASK", "TW"]]),
+            "UDFVALUE": (["udf_type_id", "fk_id", "udf_text"], [["5", k, v] for k, v in values.items()])}
+
+
+TW_MAPPING = {"task_udfs": {"time_windows": "TW"}}
+
+ASSIGN_FIELDS = ["taskrsrc_id", "task_id", "rsrc_id", "target_qty", "remain_qty", "act_reg_qty"]
+
+
+class TestReplanRebasesHours:
+    """The re-plan's plan starts 48 h after the first outage day (data date day 3, 14:00).
+
+    Hours that the supplement and P6 user fields give from the first day move back 48 h.
+    """
+
+    TASKS, LINKS = TestReplan.TASKS, TestReplan.LINKS
+
+    def _replan(self, tmp_path, *, udf=None, supplement=None, assign=None, **kw):
+        extra = dict(_udf_windows(udf or {}))
+        if assign is not None:
+            extra["RSRC"] = (["rsrc_id", "rsrc_short_name", "rsrc_name", "rsrc_type"], [RSRC[2]])
+            extra["TASKRSRC"] = (ASSIGN_FIELDS, [[str(700 + i), *a] for i, a in enumerate(assign)])
+        return convert_xer(_export(tmp_path, self.TASKS, self.LINKS, data_date="2025-04-09 14:00",
+                                   extra=extra), TW_MAPPING if udf else None, supplement,
+                           duration_basis="remaining", **kw)
+
+    def test_user_field_windows_move_to_the_data_date_day(self, tmp_path):
+        r = self._replan(tmp_path, udf={"3": "10-20; 50-62; 70-90"})
+        assert _tasks(r)["C"]["time_windows"] == [{"earliest": 22, "latest": 42}]
+        [closed] = _issue(r, "status", "window closed before the data date")
+        assert closed.items == ["C"] and "user field TW" in closed.message
+        assert _issue(r, "status", "moved back 48 h")[0].items == ["C"]
+
+    def test_a_moved_window_binds_in_the_schedule(self, tmp_path):
+        # C waits for B (4 h from hour 14 → 18) and for its window (hour 70 on day 1 → 22).
+        r = self._replan(tmp_path, udf={"3": "70-90"})
+        path = tmp_path / "plan.json"
+        path.write_text(json.dumps(r.plan), encoding="utf-8")
+        logging.disable(logging.WARNING)
+        try:
+            pert = Pert.from_json_file(str(path), schema_path=SCHEMA_PATH)
+            pert.generateInfo()
+            pert.calculateScheduleWithResources()
+        finally:
+            logging.disable(logging.NOTSET)
+        day3 = datetime(2025, 4, 9)
+        starts = {a.returnName(): (a.returnAbsTimes()[0] - day3).total_seconds() / 3600
+                  for a in pert.forwardDict}
+        assert starts["B"] == pytest.approx(14, abs=0.01) and starts["C"] == pytest.approx(22)
+
+    def test_every_window_closed(self, tmp_path):
+        r = self._replan(tmp_path, udf={"3": "10-20"})
+        assert "time_windows" not in _tasks(r)["C"]
+        assert _issue(r, "status", "every window closed")[0].items == ["C"]
+
+    def test_override_hours_move(self, tmp_path):
+        r = self._replan(tmp_path, supplement={"task_overrides": {
+            "C": {"window_earliest_start_hours": 60, "window_latest_finish_hours": 100},
+            "B": {"window_latest_finish_hours": 50},
+            "D": {"time_windows": [{"earliest": 40, "latest": 120}]}}})
+        t = _tasks(r)
+        assert (t["C"]["window_earliest_start_hours"], t["C"]["window_latest_finish_hours"]) == (12, 52)
+        assert "window_latest_finish_hours" not in t["B"]
+        assert _issue(r, "status", "finish-by hour already past")[0].items == ["B"]
+        assert t["D"]["time_windows"] == [{"earliest": 0, "latest": 72}]
+        assert t["D"]["window_earliest_start_hours"] == 30                 # from its P6 constraint
+
+    def test_source_windows_wait_for_the_data_date(self, tmp_path):
+        r = self._replan(tmp_path, udf={"2": "40-100"}, add_start_end=False,
+                         supplement={"task_overrides": {"D": {"window_earliest_start_hours": 50}}})
+        t = _tasks(r)
+        assert t["B"]["time_windows"] == [{"earliest": 14, "latest": 52}]
+        assert t["D"]["window_earliest_start_hours"] == 14         # 50 - 48, then the data date
+
+    def test_a_planning_conversion_moves_nothing(self, tmp_path):
+        r = convert_xer(_export(tmp_path, [_task("1", "A", 8)], extra=_udf_windows({"1": "70-90"})),
+                        TW_MAPPING)
+        assert _tasks(r)["A"]["time_windows"] == [{"earliest": 70, "latest": 90}]
+        assert not _issue(r, "status")
+
+    def test_a_data_date_before_the_outage_moves_nothing(self, tmp_path):
+        tasks = [_task("1", "A", 8)]
+        r = convert_xer(_export(tmp_path, tasks, data_date="2025-03-28 16:00",
+                                extra=_udf_windows({"1": "70-90"})), TW_MAPPING,
+                        duration_basis="remaining")
+        assert _tasks(r)["A"]["time_windows"] == [{"earliest": 70, "latest": 90}]
+
+    def test_stock_counts_deliveries_and_use(self, tmp_path):
+        # A (finished) used 3; B (in progress) used 4 of 6; C still needs 1.
+        r = self._replan(tmp_path, assign=[["1", "63", "3", "0", ""], ["2", "63", "6", "2", ""],
+                                           ["3", "63", "1", "1", ""]],
+                         supplement={"consumables": [{
+                             "item_id": "SUIT", "description": "Suits", "total_quantity": 10,
+                             "restocks": [{"delivery_hour": 30, "quantity": 5},
+                                          {"delivery_hour": 70, "quantity": 4}]}]})
+        [suit] = r.plan["consumables"]
+        assert suit["total_quantity"] == 10 + 5 - 7
+        assert suit["restocks"] == [{"delivery_hour": 22, "quantity": 4}]
+        t = _tasks(r)
+        assert t["B"]["required_consumables"] == [{"item_id": "SUIT", "quantity_needed": 2}]
+        assert t["C"]["required_consumables"] == [{"item_id": "SUIT", "quantity_needed": 1}]
+        note = _issue(r, "status", "Re-plan stock of SUIT")[0]
+        assert note.items == ["A", "B"] and "10 + 5 delivered - 7 used so far = 8" in note.message
+        assert r.report.ok
+
+    def test_actual_quantities_come_first(self, tmp_path):
+        r = self._replan(tmp_path, assign=[["1", "63", "3", "0", "5"]],
+                         supplement={"consumables": [{"item_id": "SUIT", "description": "Suits",
+                                                      "total_quantity": 10}]})
+        assert r.plan["consumables"][0]["total_quantity"] == 5
+
+    def test_work_with_nothing_left_to_use_needs_none(self, tmp_path):
+        r = self._replan(tmp_path, assign=[["2", "63", "6", "0", ""]],
+                         supplement={"consumables": [{"item_id": "SUIT", "description": "Suits",
+                                                      "total_quantity": 10}]})
+        assert "required_consumables" not in _tasks(r)["B"]
+        assert r.plan["consumables"][0]["total_quantity"] == 4
+
+    def test_used_up_stock(self, tmp_path):
+        r = self._replan(tmp_path, assign=[["1", "63", "3", "0", ""], ["3", "63", "1", "1", ""]],
+                         supplement={"consumables": [{"item_id": "SUIT", "description": "Suits",
+                                                      "total_quantity": 2}]})
+        assert 0 < r.plan["consumables"][0]["total_quantity"] < 1e-3
+        [w] = _issue(r, "status", "used up at the data date")
+        assert "1 more used than was there" in w.message and r.report.ok
+
+    def test_use_without_supplement_stock(self, tmp_path):
+        r = self._replan(tmp_path, assign=[["1", "63", "3", "0", ""]], supplement={"consumables": []})
+        assert _issue(r, "status", "gives no stock for it")[0].items == ["A"]
 
 
 # ---------------------------------------------------------------------------
