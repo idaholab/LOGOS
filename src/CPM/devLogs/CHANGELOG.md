@@ -29,6 +29,37 @@ crash). Regression: `test_bugfix_regressions.py::TestReplanRecomputesPriorityMet
 stale-metric test only; dropping `calculate_gp_rules` reddens the public-crash
 test only). Full CPM suite: 898 passed.
 
+### Behavior change — `replan` keeps the plan-of-record order by default (2026-12-23)
+
+(Placed here, next to the earlier replan entry, rather than at the top of the
+section, so that it merges cleanly with the Monte Carlo entries above.)
+
+`replan(..., sequence='plan_of_record')` is the new default: the remaining
+work is dispatched in the order the plan being replaced started it (ties keep
+any external priorities), and a new activity joins at its earliest start. A
+replan with no changes therefore gives the plan back, and a change only moves
+the work it affects. Before, `replan` re-ranked the remaining work from the
+replan time, which could move work no change touched; pass
+`sequence='reoptimize'` for that behaviour. When the old order would miss a
+time window or leave work unscheduled (plans with deadline windows, dose
+budgets or consumables), the replan re-optimizes a copy and adopts it if it
+does better (`changes['sequence_note']` says so); every member of the plan is
+then a copy.
+
+- New options: `freeze_hours` (keep the next shift as briefed), `pinned`
+  (activities that keep their planned start), and `compare_replans` (several
+  settings side by side on copies of the plan).
+- New report `result['changes']`: kept and not kept, pins ignored, moved,
+  added (the new activities), newly scheduled, unscheduled and `complete`,
+  finish before and after, and the sequence used.
+- The same plan-of-record order is used by the Monte Carlo baseline policy
+  (`run_monte_carlo(priority_policy='baseline')`, see "the plan of record is a
+  plain run with the rule") and by the DACKAR schedule adapter when it inserts
+  a job (`CPM.dackar_adapter`, a separate change): all three dispatch the
+  planned work in the order the plan of record started it.
+- Manual: `pert.rst` (`replan`, `compare_replans`). Tests:
+  `test_replan_options.py`.
+
 ### Correctness — augmented-graph location arcs cover all overlapping pairs (B5) (2026-09-03, round 2)
 
 Finding B5 (`devLogs/PERT_MANUAL_REVIEW_2026-09-03.md`). `_build_augmented_graph`

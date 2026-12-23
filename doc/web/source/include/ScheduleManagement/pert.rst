@@ -238,7 +238,71 @@ Scenario updates, multi-mode, and replanning
   order the candidates.
 - **replan(current_time_hours, ...)**: replan the rest of the schedule from a
   mid-outage snapshot. Completed and in-progress work is frozen and the
-  remaining activities are rescheduled.
+  remaining activities are rescheduled. Two options limit how much of the plan
+  moves:
+
+  - ``freeze_hours`` keeps the next shift as briefed. The "next shift" is a
+    rolling window from the replan time, not the calendar's shift changes.
+    Every activity planned to start within that many hours keeps its planned
+    start, and no other
+    activity, including a new one, starts before the window ends. Work that
+    was planned inside the window but cannot keep its start is not held back:
+    it starts as soon as its predecessors and resources allow. The window
+    never closes a time window: if waiting for it would make an activity miss
+    its deadline, the activity's own windows apply instead.
+  - ``pinned`` lists activities that keep their planned start wherever it is,
+    for example because a vendor crew is booked. The not-yet-started work
+    leading to a pinned activity keeps its planned start too, since the pin
+    cannot hold otherwise; other work may still start earlier. Only
+    activities already in the plan can be pinned. A pin that cannot hold is
+    logged as a warning, and a pin on work already started is reported under
+    ``changes['pins_ignored']``.
+
+  Kept activities reserve their crews, equipment, and location from their
+  planned start, and hold their plant system states over their planned
+  interval: other work that needs one of those systems in another state cannot
+  overlap them. An activity cannot be kept when a predecessor now finishes
+  after its planned start (it now follows a new activity, or an in-progress
+  predecessor overran) or when what it needs is no longer available, including
+  a system held in another state at its planned time; it is then rescheduled
+  with the rest. Activities with the same planned start are decided in
+  precedence order, so a zero-duration milestone does not make its successor
+  lose its start. The result's ``changes`` entry lists the activities
+  that were kept and not kept, with the reason, every activity whose start
+  moved, with the old and new start, the new activities (``added``), planned
+  work that the plan being replaced left unscheduled and that now has a start
+  (``newly_scheduled``), and the activities left unscheduled (``unscheduled``,
+  never START or END, with ``complete`` false). The
+  finish leaves unscheduled work out, so check ``complete`` before comparing
+  finishes.
+
+  ``sequence`` sets the order of the remaining work. With
+  ``'plan_of_record'`` (**default**) it keeps the order of the plan being
+  replaced, and a new activity joins at its earliest start. A replan with no
+  changes then gives the plan back, and a change only moves the work it
+  affects. This holds for the strategies that start work in priority order
+  (``max_use_res_ranked`` and ``first``). With ``'reoptimize'`` the remaining
+  work is ranked again, by the external priorities when they are set and by
+  ``priority_rule`` otherwise, which can find an earlier finish but can also
+  move work that no change touched. ``'reoptimize'`` is what ``replan`` did
+  before this option existed: pass it to get the earlier behaviour. Keeping the old order does not
+  see how much slack an activity has left before a time window closes, so when
+  a change makes the old order miss a window or leave work unscheduled, the
+  replan re-optimizes instead if that does better, and says so in
+  ``changes['sequence_note']``. To compare the two, a plan with deadline
+  windows, dose budgets, or consumables is copied before replanning; when the
+  re-optimized copy is adopted, every member of the plan is a copy (the
+  activities and also the pools, such as ``crew_pool``), so look activities up
+  by name, and pools from the plan, afterwards.
+- **compare_replans(current_time_hours, alternatives=None, shift_hours=12,
+  pinned=None, ...)**: run several replan settings on copies of the plan and
+  return one row per setting: the finish and its change, how many activities
+  move in the next shift and the one after, the largest and the total move, how
+  many frozen or pinned activities were kept, and whether all the work was
+  scheduled (``complete``). By default it compares *next shift
+  fixed*, *next shift free*, and *next shift free, re-optimized*, plus *next
+  shift free, no pins* when pins are given, which shows what the pins cost. The plan itself is not changed; the
+  chosen row's ``settings`` are passed to ``replan``.
 - **clone_for_analysis()**: return an independent copy of the ``Pert``
   object for what-if analysis that leaves the original unchanged.
 
