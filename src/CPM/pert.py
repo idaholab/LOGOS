@@ -1450,6 +1450,28 @@ class Pert:
             windows = raised or windows
         return windows
 
+    def _violation_windows(self, act, windows) -> list:
+        """
+        The windows a window violation reports for ``act``.
+
+        Parameters
+        ----------
+        act : Activity
+            The activity that missed its windows.
+        windows : list of (float, float)
+            The windows the scheduler checked (:meth:`_resolve_windows`),
+            which a replan's frozen window may have raised.
+
+        Returns
+        -------
+        list of dict
+            ``{'earliest', 'latest'}`` per window: the activity's own declared
+            windows when it has any, so a raised earliest start does not show
+            as the activity's window; otherwise ``windows``.
+        """
+        shown = self._declared_windows(act) or windows
+        return [{'earliest': w[0], 'latest': w[1]} for w in shown]
+
     def _declared_windows(self, act) -> list:
         """
         The activity's own time windows.
@@ -2518,7 +2540,8 @@ class Pert:
 
     @staticmethod
     def _state_conflict(activity, start, end, holders):
-        """The first holder whose plant-system state conflicts with ``activity``.
+        """
+        The first holder whose plant-system state conflicts with ``activity``.
 
         Parameters
         ----------
@@ -3226,20 +3249,27 @@ class Pert:
         and lasts ``freeze_hours`` keeps its planned start, and no other
         activity — including a new one — starts before the window ends.
         (Work planned to start exactly at ``current_time_hours`` counts as
-        started.)  ``pinned``
+        started.)  Work that was planned inside the window but cannot keep its
+        start is not held back: it starts as soon as its predecessors and
+        resources allow.  The window never closes a time window: if waiting
+        for it would make an activity miss its deadline, the activity's own
+        windows apply instead.  ``pinned``
         names activities that keep their planned start wherever it is (a
         vendor crew is booked, the job is already briefed); the not-yet-started
         work leading to a pinned activity keeps its planned start too, since
         the pin cannot hold otherwise.  Other work may still use the capacity
-        they leave.  Kept activities reserve their
-        crews, equipment and location from their planned start, so nothing
-        rescheduled can take them.  An activity cannot be kept when a
+        they leave.  Kept activities reserve their crews, equipment and
+        location from their planned start, and hold their plant system states
+        over their planned interval, so nothing rescheduled can take them or
+        overlap them in another state.  An activity cannot be kept when a
         predecessor now finishes after its planned start (for example, it now
         follows a new activity, or an in-progress predecessor overran) or when
-        what it needs is no longer available then (``resource_updates``); it is
-        then rescheduled like the rest and reported under ``not_kept``.
-        ``freeze_hours=0`` and no pins (the defaults) reschedule all
-        not-yet-started work from ``current_time_hours``.
+        what it needs is no longer available then (``resource_updates``, or a
+        system held in another state); it is then rescheduled like the rest
+        and reported under ``not_kept``.  Activities with the same planned
+        start are decided in precedence order.  ``freeze_hours=0`` and no pins
+        (the defaults) reschedule all not-yet-started work from
+        ``current_time_hours``.
 
         ``sequence`` sets the order in which the remaining work is dispatched.
         ``'plan_of_record'`` (default) keeps the order of the plan being
@@ -3261,8 +3291,10 @@ class Pert:
         the plan-of-record order can leave work unscheduled; the plan is then
         copied before replanning, and if re-optimizing the copy completes more
         work or misses fewer windows its result is adopted (``changes``
-        says so).  The plan's activity objects, including ``new_activities``,
-        are then copies: look activities up by name afterwards.
+        says so).  Every member of the plan is then a copy: the activities,
+        including ``new_activities``, and also the pools (``crew_pool`` and
+        the others) and any other attribute.  Look activities up by name, and
+        pools from the plan, afterwards.
 
         "Next shift" is a rolling window of ``freeze_hours`` from
         ``current_time_hours``, not tied to the calendar's shift changes.
@@ -3319,10 +3351,12 @@ class Pert:
             and END are never listed); ``pins_ignored`` (pins on work already
             started or finished); ``moved`` (every activity that had not
             started, with its old and new start in hours and the shift, for
-            those whose start changed); ``n_moved``; ``added`` (the new
-            activities, with their start; ``None`` if not scheduled);
-            ``unscheduled`` (activities that did not start, so
-            ``finish_after_hours`` leaves them out) and ``complete``;
+            those whose start changed); ``n_moved``; ``added`` (the
+            ``new_activities``, with their start; ``None`` if not scheduled);
+            ``newly_scheduled`` (planned activities the plan being replaced
+            left unscheduled that now have a start); ``unscheduled``
+            (activities that did not start, so ``finish_after_hours`` leaves
+            them out; never START or END) and ``complete``;
             ``finish_before_hours`` and ``finish_after_hours``; ``sequence``,
             ``sequence_requested`` and ``sequence_note``.
 
@@ -3599,7 +3633,8 @@ class Pert:
             self.priorities = external
 
         result['changes'] = self._replan_changes(
-            current_time_hours, old_start, old_finish, freeze_hours)
+            current_time_hours, old_start, old_finish, freeze_hours,
+            new_names={act.name for act in (new_activities or [])})
         result['changes']['pins_ignored'] = pins_ignored
         for item in result['changes']['not_kept']:
             if item['reason'] == 'pinned':
@@ -3722,7 +3757,8 @@ class Pert:
         return rows
 
     def _replan_changes(self, current_time_hours: float, old_start: dict,
-                        old_finish: float, freeze_hours: float) -> dict:
+                        old_finish: float, freeze_hours: float,
+                        new_names: Optional[set] = None) -> dict:
         """
         What a replan changed.
 
@@ -3736,6 +3772,8 @@ class Pert:
             Its finish (hours).
         freeze_hours : float
             The frozen window used.
+        new_names : set of str, optional
+            Names of the activities the replan added (``new_activities``).
 
         Returns
         -------
@@ -3743,19 +3781,25 @@ class Pert:
             The ``changes`` report described in :meth:`replan`.
         """
         tol = 1e-3   # hours (3.6 s): below the scheduler's time resolution
-        moved, added, unscheduled = [], [], []
+        new_names = new_names or set()
+        moved, added, unscheduled, newly_scheduled = [], [], [], []
         finish = 0.0
         for act in self.forwardDict:
             st, et = act.returnAbsTimes()
             if et is not None:
                 finish = max(finish, (et - self.startTime).total_seconds() / 3600.0)
-            if st is None:
+            milestone = act.name.upper() in ('START', 'END')
+            if st is None and not milestone:
                 unscheduled.append(act.name)
             old = old_start.get(act.name)
-            if act.name not in old_start and act.name.upper() not in ('START', 'END'):
-                added.append({'task_id': act.name, 'new_start_hours': None if st is None
-                              else (st - self.startTime).total_seconds() / 3600.0})
-            if old is None or old < current_time_hours or act.name.upper() in ('START', 'END'):
+            new_h = None if st is None else (st - self.startTime).total_seconds() / 3600.0
+            if act.name in new_names:
+                added.append({'task_id': act.name, 'new_start_hours': new_h})
+                continue
+            if old is None and new_h is not None and not milestone:
+                # Planned work the plan being replaced left unscheduled.
+                newly_scheduled.append({'task_id': act.name, 'new_start_hours': new_h})
+            if old is None or old < current_time_hours or milestone:
                 continue
             new = None if st is None else (st - self.startTime).total_seconds() / 3600.0
             if new is None or abs(new - old) > tol:
@@ -3776,6 +3820,7 @@ class Pert:
             'moved': moved,
             'n_moved': len(moved),
             'added': sorted(added, key=lambda a: a['task_id']),
+            'newly_scheduled': sorted(newly_scheduled, key=lambda a: a['task_id']),
             'unscheduled': sorted(unscheduled),
             'complete': not unscheduled,
             'finish_before_hours': old_finish,
@@ -4600,8 +4645,7 @@ class Pert:
                         self._window_violations.append({
                             'activity':      act.name,
                             'reason':        'window_missed',
-                            'windows':       [{'earliest': w[0], 'latest': w[1]}
-                                              for w in windows],
+                            'windows':       self._violation_windows(act, windows),
                             'current_hours': current_hours,
                             'duration_hours': eff,
                         })
@@ -4752,8 +4796,7 @@ class Pert:
                         self._window_violations.append({
                             'activity':      act.name,
                             'reason':        'window_missed',
-                            'windows':       [{'earliest': w[0], 'latest': w[1]}
-                                              for w in windows],
+                            'windows':       self._violation_windows(act, windows),
                             'current_hours': current_hours,
                             'duration_hours': eff,
                         })
@@ -8182,7 +8225,7 @@ class Pert:
                     self._window_violations.append({
                         'activity':       act.name,
                         'reason':         'window_missed',
-                        'windows':        [{'earliest': w[0], 'latest': w[1]} for w in windows],
+                        'windows':        self._violation_windows(act, windows),
                         'current_hours':  current_hours,
                         'duration_hours': eff,
                     })

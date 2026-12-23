@@ -564,15 +564,14 @@ class TestGraphBuiltPlans:
 
 
 # A and C need system S in ISOLATED, B and D in ENERGIZED; no precedence among
-# them, so the system state alone sequences them: A, C | B | D or similar.
-_STATE_PLAN = dict(
-    chain=[("A", 4)], extra_edges=(),
-    states={"A": ("S", "ISOLATED"), "B": ("S", "ENERGIZED"),
-            "C": ("S", "ISOLATED"), "D": ("S", "ENERGIZED")})
+# them, so the system state alone sequences them: A and C at 0 h, then B and D
+# at 4 h.
+_STATES = {"A": ("S", "ISOLATED"), "B": ("S", "ENERGIZED"),
+           "C": ("S", "ISOLATED"), "D": ("S", "ENERGIZED")}
 
 
 def _state_plan():
-    p = _graph_plan([("A", 4), ("B", 3), ("C", 2), ("D", 4)], states=_STATE_PLAN["states"])
+    p = _graph_plan([("A", 4), ("B", 3), ("C", 2), ("D", 4)], states=_STATES)
     # Make the four independent: rebuild without the chain links.
     acts = {a.name: a for a in p.forwardDict}
     fwd = {acts["START"]: [acts[n] for n in "ABCD"], acts["END"]: []}
@@ -624,7 +623,6 @@ class TestSystemStatesOfKeptWork:
         assert _state_overlaps(p) == []
         assert next(a for a in p.forwardDict if a.name == "NEW").returnAbsTimes()[0] is not None
 
-
     def test_a_pinned_job_blocks_conflicting_work_before_it_starts(self):
         # D (ENERGIZED) is pinned at 4-8 h.  A new 6 h ISOLATED job ready at 0.5 h
         # would overlap D, although nothing ENERGIZED is held at the replan time.
@@ -635,7 +633,6 @@ class TestSystemStatesOfKeptWork:
         assert _starts(p)["D"] == 4.0
         assert _state_overlaps(p) == []
         assert _starts(p)["NEW"] >= 8.0 - 1e-9
-
 
     def test_kept_work_does_not_release_a_state_others_hold(self):
         # P (ENERGIZED, 0-8 h) is running at the replan; K (ENERGIZED, 5-7 h) is
@@ -795,7 +792,8 @@ class TestReportAdditions:
                                               "new_count": 0}])
         c = r["changes"]
         assert not c["complete"] and c["unscheduled"]
-        assert len(c["unscheduled"]) == r["n_activities"] - r["n_completed"]
+        # Every activity with no start, except END (not work), which waits for them.
+        assert set(c["unscheduled"]) == {n for n, h in _starts(p).items() if h is None} - {"END"}
         rows = _planned().compare_replans(40.0, resource_updates=[
             {"skill_type": "MECHANIC", "from_hour": 40, "new_count": 0}])
         assert all(row["complete"] is False for row in rows)
@@ -854,3 +852,97 @@ class TestReoptimizeIsTheEarlierReplan:
         q._generate_info_from(22.5)
         q.calculateScheduleWithResources_from(22.5, sgs="max_use_res_ranked", priority_rule="")
         assert _starts(p) == _starts(q)
+
+
+# ---------------------------------------------------------------------------
+# Second review follow-ups: the report's added work, declared windows in a
+# violation, the system-state interval of kept work, dose and consumables
+# ---------------------------------------------------------------------------
+
+class TestAddedIsOnlyNewWork:
+    def test_planned_work_left_unscheduled_is_not_added(self):
+        # C cannot meet its window, so the plan leaves it unscheduled; once the
+        # window is lifted the replan schedules it.  It is planned work, not new.
+        p = _graph_plan([("A", 4), ("B", 4)])
+        c = Activity("C", 4.0)
+        c.time_windows = [{"earliest": 0.0, "latest": 1.0}]
+        start = next(a for a in p.forwardDict if a.name == "START")
+        end = next(a for a in p.forwardDict if a.name == "END")
+        p.forwardDict[start].append(c)
+        p.forwardDict[c] = [end]
+        p.resetInitialGraph()
+        p.generateInfo()
+        p.calculateScheduleWithResources()
+        assert _starts(p)["C"] is None
+        c.time_windows = []
+        out = p.replan(2.0, pinned=["C"])
+        ch = out["changes"]
+        assert ch["added"] == []
+        assert [n["task_id"] for n in ch["newly_scheduled"]] == ["C"]
+        assert ch["pins_ignored"] == [{"task_id": "C", "why": "it has no start in the current plan"}]
+
+    def test_unscheduled_never_lists_start_or_end(self):
+        p = _planned()
+        c = p.replan(40.0, resource_updates=[{"skill_type": "MECHANIC", "from_hour": 40,
+                                              "new_count": 0}])["changes"]
+        assert c["unscheduled"] and not {"START", "END"} & set(c["unscheduled"])
+
+
+class TestViolationShowsTheDeclaredWindow:
+    def test_a_raised_window_is_not_reported_as_the_activitys(self):
+        # A -> X -> W, W due by 17 h.  Replanning at 2 h with a 12 h frozen window
+        # releases W at 14 h (its window becomes 14-17 h); A's 2 h overrun then
+        # makes W miss it.  The violation shows W's own window, 0-17 h.
+        p = _graph_plan([("A", 4), ("X", 10), ("W", 3)])
+        w = next(a for a in p.forwardDict if a.name == "W")
+        w.time_windows = [{"earliest": 0.0, "latest": 17.0}]
+        p.calculateScheduleWithResources()
+        assert _starts(p)["W"] == 14.0
+        out = p.replan(2.0, freeze_hours=12, duration_overrides={"A": 6.0})
+        [v] = [v for v in out["window_violations"] if v["activity"] == "W"]
+        assert v["windows"] == [{"earliest": 0.0, "latest": 17.0}]
+
+
+class TestKeptWorkStateInterval:
+    def test_an_overrun_into_a_kept_jobs_interval_drops_it(self):
+        # P (ENERGIZED) runs 0-4 h; K (ISOLATED) is pinned at 5-7 h, after Z, with
+        # no link to P.  P now overruns to 6 h, into K's planned interval, so K
+        # cannot keep its start without overlapping P in the other state.
+        acts = {n: Activity(n, h) for n, h in
+                [("START", 0), ("P", 4), ("Z", 5), ("K", 2), ("END", 0)]}
+        acts["P"].required_system_states = [{"system_id": "S", "required_state": "ENERGIZED"}]
+        acts["K"].required_system_states = [{"system_id": "S", "required_state": "ISOLATED"}]
+        fwd = {acts["START"]: [acts["P"], acts["Z"]], acts["Z"]: [acts["K"]],
+               acts["P"]: [acts["END"]], acts["K"]: [acts["END"]], acts["END"]: []}
+        p = Pert(graph=fwd)
+        p.crew_pool, p.equipment_pool, p.location_pool = ResourcePool(), EquipmentPool(), LocationPool()
+        p.system_state_pool = SystemStatePool.from_json(
+            [{"system_id": "S", "description": "S", "valid_states": ["ISOLATED", "ENERGIZED"]}])
+        p.startTime = _T0
+        p.generateInfo()
+        p.calculateScheduleWithResources()
+        assert (_starts(p)["P"], _starts(p)["K"]) == (0.0, 5.0)
+        out = p.replan(2.0, pinned=["K"], duration_overrides={"P": 6.0})
+        [nk] = out["changes"]["not_kept"]
+        assert nk["task_id"] == "K" and "holds a plant system" in nk["why"]
+        assert _state_overlaps(p) == []
+        assert _starts(p)["K"] >= 6.0 - 1e-9
+
+
+class TestDoseAndConsumablesOfKeptWork:
+    def test_kept_work_draws_its_dose_and_consumables_once(self):
+        # A no-change replan with a frozen window over dose-drawing (T20) and
+        # consumable-using (T24) work ends with the same dose used and stock left
+        # as the plan itself: kept work draws them once, not twice or not at all.
+        p = _planned()
+        starts = _starts(p)
+        dose = {s: t.consumed_mrem for s, t in p.dose_trackers.items()}
+        stock = p.consumable_pool.get_remaining("AC_SUIT")
+        now = min(starts["T20"], starts["T24"]) - 1.0
+        freeze = max(starts["T20"], starts["T24"]) - now + 1.0
+        out = p.replan(now, freeze_hours=freeze)
+        kept = {k["task_id"] for k in out["changes"]["kept"]}
+        assert {"T20", "T24"} <= kept
+        assert _starts(p) == starts
+        assert {s: t.consumed_mrem for s, t in p.dose_trackers.items()} == pytest.approx(dose)
+        assert p.consumable_pool.get_remaining("AC_SUIT") == pytest.approx(stock)

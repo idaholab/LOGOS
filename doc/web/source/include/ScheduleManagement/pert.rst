@@ -269,8 +269,10 @@ Scenario updates, multi-mode, and replanning
   precedence order, so a zero-duration milestone does not make its successor
   lose its start. The result's ``changes`` entry lists the activities
   that were kept and not kept, with the reason, every activity whose start
-  moved, with the old and new start, the new activities (``added``), and the
-  activities left unscheduled (``unscheduled``, with ``complete`` false). The
+  moved, with the old and new start, the new activities (``added``), planned
+  work that the plan being replaced left unscheduled and that now has a start
+  (``newly_scheduled``), and the activities left unscheduled (``unscheduled``,
+  never START or END, with ``complete`` false). The
   finish leaves unscheduled work out, so check ``complete`` before comparing
   finishes.
 
@@ -289,8 +291,9 @@ Scenario updates, multi-mode, and replanning
   replan re-optimizes instead if that does better, and says so in
   ``changes['sequence_note']``. To compare the two, a plan with deadline
   windows, dose budgets, or consumables is copied before replanning; when the
-  re-optimized copy is adopted, the plan's activity objects are copies, so
-  look activities up by name afterwards.
+  re-optimized copy is adopted, every member of the plan is a copy (the
+  activities and also the pools, such as ``crew_pool``), so look activities up
+  by name, and pools from the plan, afterwards.
 - **compare_replans(current_time_hours, alternatives=None, shift_hours=12,
   pinned=None, ...)**: run several replan settings on copies of the plan and
   return one row per setting: the finish and its change, how many activities
