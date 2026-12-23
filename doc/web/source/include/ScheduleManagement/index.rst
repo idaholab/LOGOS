@@ -40,5 +40,6 @@ heuristic optimization algorithms will follow in a later subsection.
    :maxdepth: 2
 
    rcpsp_overview
+   p6_import
    pert
    priority_rules

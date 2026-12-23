@@ -17,8 +17,9 @@ The export follows real P6 conventions:
   windows), WBS packages one level below the project node;
 * things a converter must leave out or tolerate: a level-of-effort activity
   linked start-to-start / finish-to-finish, a resource used only by it, an
-  unmapped "Discipline" code, crew limit rows dated before the outage, and a
-  second project in the same file (with a non-ASCII name).
+  unmapped "Discipline" code, crew limit rows dated before the outage, a
+  second project in the same file, and non-ASCII characters (the em dashes
+  in some activity names, written as Windows-1252 byte 0x97).
 
 What P6 does not hold goes in the plant supplement: locations and their
 limits, plant systems, safety functions, consumable stock, the RCT dose
@@ -76,7 +77,13 @@ def _hours(origin: datetime, h: float) -> str:
 
 
 def _schedule(tasks):
-    """Early / late start in hours (finish-to-start with lags, earliest windows)."""
+    """Early / late start in hours (finish-to-start with lags, earliest windows).
+
+    Latest-finish windows are ignored, so the total float written to the
+    export can exceed what LOGOS computes (for example 157 h where LOGOS gives
+    120 h).  The converter does not read float, so the
+    round trip is unaffected.
+    """
     succ = {t["task_id"]: [(s, 0.0) if isinstance(s, str) else (s["task_id"], float(s.get("lag_hours", 0)))
                            for s in t["successors"]] for t in tasks}
     dur = {t["task_id"]: float(t["duration"]) for t in tasks}

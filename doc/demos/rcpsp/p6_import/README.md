@@ -33,7 +33,8 @@ plan is still written), and 2 when the file can't be converted at all.
   - crews, equipment and materials, and their assignments (workers per hour
     gives the crew size; an assignment to a role alone becomes a crew named
     after the role)
-  - crew and equipment limits over time (`RSRCRATE`, `ROLELIMIT`)
+  - crew and equipment limits over time (`RSRCRATE`, `ROLELIMIT`, or
+    `ROLERATE` for a role without `ROLELIMIT`)
   - date constraints, which become time windows
   - project dates (a start time after midnight holds back the first work)
 
@@ -52,9 +53,13 @@ plan is still written), and 2 when the file can't be converted at all.
   calendar finishes sooner than in P6. `elapsed` stretches durations and lags
   by 168 / the calendar's hours per week, spreading the work evenly over the
   week. Either way, activities on calendars shorter than 24 x 7 are reported.
-- **Schema check:** the plan is checked against `outage_schema.json` by
-  default, and every violation is a report error. `--no-validate` (or
-  `validate=False`) skips the check.
+- **Checks:** the plan is checked against `outage_schema.json` by default,
+  and every violation is a report error (`--no-validate`, or `validate=False`,
+  skips this). LOGOS's data validator always checks links, hold points,
+  crafts, equipment, locations and loops, and the converter adds plant
+  systems, zones, consumables and substitute crafts.
+- **Encoding:** UTF-8 or Windows-1252 is detected; `--encoding` overrides it,
+  and bytes that don't decode are counted in a warning.
 - **The site mapping** (`--mapping`) says which activity codes and
   user-defined fields hold plant fields that P6 has no standard place for:
   work location, hold point, dose rate, zones, required system states,
@@ -94,8 +99,10 @@ Each one is reported when it applies.
 `make_npp_p6_export.py` writes the 68-activity outage demo
 (`../outage_demo/npp_outage.json`) as a P6 export that follows real P6
 conventions. It uses Windows-1252 and CRLF, real code values, plant fields in
-activity codes and UDFs, and a level-of-effort activity. A second project in
-the same file has a non-ASCII name.
+activity codes and UDFs, a level-of-effort activity, and a second project in
+the same file. Its only non-ASCII characters are the em dashes in some activity
+names. The total float it writes ignores latest-finish windows; the converter
+doesn't read float.
 
 | File | Contents |
 |---|---|

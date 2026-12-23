@@ -203,6 +203,13 @@ class TestLinks:
         assert _tasks(r)["A"]["successors"] == [{"task_id": "B", "lag_hours": 5}]
         assert _issue(r, "links", "merged")
 
+    def test_links_to_a_dropped_duplicate_are_reported_with_it(self, tmp_path):
+        # A second "A" (P6 id 2) is left out; its link is not "another project".
+        r = convert_xer(_export(tmp_path, [_task("1", "A", 4), _task("2", "A", 2), _task("3", "B", 1)],
+                                [("2", "3", "PR_FS", "0")]))
+        assert _issue(r, "activities", "left-out duplicate")[0].items == ["A->B"]
+        assert not _issue(r, "links", "other projects")
+
     def test_links_to_other_projects_are_dropped(self, tmp_path):
         r = convert_xer(_export(tmp_path, _chain(("A", 4)), [("999", "1", "PR_FS", "0")]))
         assert _issue(r, "links", "other projects")
@@ -210,7 +217,9 @@ class TestLinks:
     def test_loop_is_an_error(self, tmp_path):
         r = convert_xer(_export(tmp_path, _chain(("A", 4), ("B", 2)),
                                 [("1", "2", "PR_FS", "0"), ("2", "1", "PR_FS", "0")]))
-        assert not r.report.ok and _issue(r, "links", "loop")
+        assert not r.report.ok
+        items = _issue(r, "references", "reference checks")[0].items
+        assert any("Circular dependency" in i for i in items)
 
 
 # ---------------------------------------------------------------------------
@@ -261,6 +270,37 @@ class TestActivities:
         assert _tasks(r)["A"]["duration"] == 10
         [issue] = _issue(r, "calendar")
         assert issue.items == ["A"] and "around the clock" in issue.message
+
+    def test_no_project_table(self, tmp_path):
+        path = _write(tmp_path, {"TASK": (TASK_FIELDS, [_task("1", "A", 4)])})
+        r = convert_xer(path, supplement={"outage": {"start_date": "2025-04-07",
+                                                     "target_end_date": "2025-04-20"}})
+        assert r.plan["outage"]["outage_id"] == "100"          # the numeric proj_id
+        assert _issue(r, "project", "No PROJECT table")
+        assert [t["task_id"] for t in r.plan["tasks"]] == ["START", "A", "END"]
+
+    def test_a_project_chosen_by_its_numeric_id(self, tmp_path):
+        r = convert_xer(_export(tmp_path, [_task("1", "A", 4)]), project="100")
+        assert r.plan["outage"]["outage_id"] == "OUT-1"
+
+    def test_excluded_task_types_can_be_set(self, tmp_path):
+        tasks = [_task("1", "A", 4), _task("2", "B", 2, ttype="TT_LOE"), _task("3", "C", 1, ttype="TT_Rsrc")]
+        default = _tasks(convert_xer(_export(tmp_path, tasks)))
+        assert "B" not in default and "C" in default
+        custom = _tasks(convert_xer(_export(tmp_path, tasks, name="c.xer"),
+                                    {"excluded_task_types": ["TT_Rsrc"]}))
+        assert "B" in custom and "C" not in custom
+
+    def test_without_a_finish_date_limits_run_60_days(self, tmp_path):
+        tables = {"PROJECT": (["proj_id", "proj_short_name", "plan_start_date"],
+                              [["100", "OUT-1", "2025-04-07 00:00"]]),
+                  "TASK": (TASK_FIELDS, [_task("1", "A", 4)]),
+                  "RSRC": (["rsrc_id", "rsrc_short_name", "rsrc_type"], [["61", "MECH", "RT_Labor"]]),
+                  "TASKRSRC": (["taskrsrc_id", "task_id", "rsrc_id", "target_qty_per_hr"],
+                               [["1", "1", "61", "2"]])}
+        r = convert_xer(_write(tmp_path, tables))
+        assert r.plan["resources"][0]["availability_periods"][0]["end_date"] == "2025-06-06T00:00:00"
+        assert _issue(r, "outage", "No target end date")
 
     def test_duplicate_ids_are_an_error(self, tmp_path):
         r = convert_xer(_export(tmp_path, [_task("1", "A", 4), _task("2", "A", 2)]))
@@ -379,7 +419,8 @@ class TestReplan:
         assert _issue(r, "status", "Finished activities left out")[0].items == ["A"]
         assert _issue(r, "status", "Re-plan from the P6 data date 2025-04-09 14:00")
 
-    def test_constraints_are_measured_from_the_data_date(self, tmp_path):
+    def test_constraints_are_measured_from_the_data_date_midnight(self, tmp_path):
+        # Data date 14:00 on Apr 9: hours count from Apr 9 00:00, so 30, not 16.
         assert _tasks(self._replan(tmp_path))["D"]["window_earliest_start_hours"] == 30
 
     def test_without_start_end_every_source_waits_for_the_data_date(self, tmp_path):
@@ -395,6 +436,17 @@ class TestReplan:
                                 data_date="2025-04-08 00:00"), duration_basis="remaining")
         assert _issue(r, "links", "Out-of-sequence")[0].items == ["A->B", "A->C"]
         assert _tasks(r)["A"]["successors"] == ["B"]
+
+    def test_normal_progress_is_not_out_of_sequence_in_a_planned_conversion(self, tmp_path):
+        # A finished, B in progress after it: normal progress, no warning.
+        tasks = [_task("1", "A", 8, status="TK_Complete", remain=0),
+                 _task("2", "B", 8, status="TK_Active", remain=2)]
+        r = convert_xer(_export(tmp_path, tasks, [("1", "2", "PR_FS", "0")]))
+        assert not _issue(r, "links", "Out-of-sequence")
+        # B started before A finished started: that is out of sequence.
+        tasks = [_task("1", "A", 8), _task("2", "B", 8, status="TK_Complete", remain=0)]
+        r = convert_xer(_export(tmp_path, tasks, [("1", "2", "PR_FS", "0")]))
+        assert _issue(r, "links", "Out-of-sequence")[0].items == ["A->B"]
 
     def test_data_date_before_the_outage_start(self, tmp_path):
         tasks = [_task("1", "A", 8), _task("2", "B", 4)]
@@ -675,6 +727,23 @@ class TestDamagedFiles:
         r = convert_xer(path, fixture.MAPPING_PATH, fixture.SUPPLEMENT_PATH, project="UNIT2_RFO_SPRING")
         assert _issue(r, "file", "No %E end marker")
 
+    def test_undecodable_bytes_are_counted(self, tmp_path):
+        path = _export(tmp_path, [_task("1", "A", 4)])
+        raw = path.read_bytes().replace(b"Activity A", b"Activity \x81A\x9d")   # undefined in cp1252
+        path.write_bytes(raw)
+        r = convert_xer(path)
+        assert r.report.encoding == "cp1252"
+        assert _issue(r, "file", "2 byte(s) do not decode as cp1252")
+        clean = convert_xer(_export(tmp_path, [_task("1", "A", 4)], name="ok.xer"))
+        assert not _issue(clean, "file", "do not decode")
+
+    def test_the_encoding_can_be_given(self, tmp_path):
+        path = _export(tmp_path, [_task("1", "A", 4)])
+        path.write_bytes(path.read_bytes().replace(b"Activity A", "Aktivität A".encode("latin-1")))
+        assert _tasks(convert_xer(path, encoding="latin-1"))["A"]["description"] == "Aktivität A"
+        with pytest.raises(ValueError, match="unknown encoding"):
+            convert_xer(path, encoding="no-such-codec")
+
     def test_malformed_rows(self, tmp_path):
         path = tmp_path / "bad.xer"
         rows = ["ERMHDR\t19.12", "%R\torphan", "%T\tPROJECT", "%R\tbefore fields",
@@ -726,6 +795,7 @@ class TestConstraints:
         ("CS_MSOA", "2025-04-01 00:00", "before the outage start"),
         ("CS_XYZ", "2025-04-08 00:00", "Unknown constraint"),
         ("CS_MSOA", "", "without a date"),
+        ("CS_MEOB", "2025-04-06 00:00", "Finish constraint at or before the outage start"),
     ])
     def test_ignored_constraints(self, tmp_path, ctype, date, note):
         r = convert_xer(_export(tmp_path, [_task("1", "A", 10, cstr=(ctype, date))]))
@@ -754,6 +824,23 @@ class TestResources:
         found = _issue(r, "resources", "start after the outage start")
         assert (found[0].items == [warned]) if warned else not found
 
+
+    def test_half_a_worker_rounds_up(self, tmp_path):
+        # 2.5 workers per hour is 3 (Python's round() would give 2), and noted.
+        r = convert_xer(_export(tmp_path, [_task("1", "A", 10)], rsrc=RSRC[:1],
+                                rates=[["61", "4.5", "2025-04-07 00:00"]], assign=[["1", "61", "2.5"]]))
+        assert _tasks(r)["A"]["required_resources"] == [{"skill_type": "MECH", "crew_count": 3}]
+        assert r.plan["resources"][0]["availability_periods"][0]["available_count"] == 5
+        assert _issue(r, "resources", "rounded")
+
+    def test_an_ignored_resource_type_is_left_out_quietly(self, tmp_path):
+        r = convert_xer(_export(tmp_path, [_task("1", "A", 10)], rsrc=RSRC,
+                                assign=[["1", "61", "2"], ["1", "64", "1"]]),
+                        {"resource_types": {"RT_Labor": "crew", "RT_Other": "ignore"}})
+        assert _tasks(r)["A"]["required_resources"] == [{"skill_type": "MECH", "crew_count": 2}]
+        assert not _tasks(r)["A"].get("required_equipment")
+        assert [c["skill_type"] for c in r.plan["resources"]] == ["MECH"]
+        assert not _issue(r, "resources", "type")
 
     def test_crews_equipment_and_materials(self, tmp_path):
         r = convert_xer(_export(
@@ -832,6 +919,19 @@ class TestResources:
                                 assign=[["1", "", "2", "", "81"]]))
         assert r.plan["resources"][0]["availability_periods"][0]["available_count"] == 4
 
+    def test_rolerate_is_read_for_roles_without_rolelimit(self, tmp_path):
+        roles = {"ROLES": (["role_id", "role_short_name"], [["81", "FITTER"], ["82", "RIGGER"]]),
+                 "ROLELIMIT": (["role_limit_id", "role_id", "max_qty_per_hr", "start_date"],
+                               [["1", "81", "5", "2025-04-07 00:00"]]),
+                 "ROLERATE": (["role_rate_id", "role_id", "max_qty_per_hr", "start_date"],
+                              [["1", "81", "9", "2025-04-07 00:00"], ["2", "82", "3", "2025-04-07 00:00"]])}
+        r = convert_xer(_export(tmp_path, [_task("1", "A", 10)], extra=roles,
+                                assign=[["1", "", "2", "", "81"], ["1", "", "1", "", "82"]]))
+        counts = {c["skill_type"]: c["availability_periods"][0]["available_count"]
+                  for c in r.plan["resources"]}
+        assert counts == {"FITTER": 5, "RIGGER": 3}        # ROLELIMIT wins for FITTER only
+        assert not _issue(r, "resources", "no limit")
+
     def test_role_and_resource_with_one_name_are_one_crew(self, tmp_path):
         roles = {"ROLES": (["role_id", "role_short_name"], [["81", "MECH"]])}
         r = convert_xer(_export(tmp_path, [_task("1", "A", 10), _task("2", "B", 4)], rsrc=RSRC[:1],
@@ -894,6 +994,17 @@ class TestSiteMapping:
                                               _task("3", "C", 5)], extra=CODE_TABLES),
                            mapping, supplement)
 
+    @pytest.mark.parametrize("text,why", [("10 to 20", "EARLIEST-LATEST"),
+                                          ("30-20", "ends before it starts")])
+    def test_a_malformed_time_window_is_left_out(self, tmp_path, text, why):
+        extra = {"UDFTYPE": (["udf_type_id", "table_name", "udf_type_label"], [["4", "TASK", "Windows"]]),
+                 "UDFVALUE": (["udf_type_id", "fk_id", "udf_text"], [["4", "1", text]])}
+        r = convert_xer(_export(tmp_path, [_task("1", "A", 10)], extra=extra),
+                        {"task_udfs": {"time_windows": "Windows"}})
+        assert "time_windows" not in _tasks(r)["A"]
+        [err] = _issue(r, "mapping", "could not be read")[0].items
+        assert err.startswith("A:Windows:") and why in err
+
     def test_hold_point_from_a_udf(self, tmp_path):
         extra = {"UDFTYPE": (["udf_type_id", "table_name", "udf_type_label"], [["5", "TASK", "HP"]]),
                  "UDFVALUE": (["udf_type_id", "fk_id", "udf_text"], [["5", "1", "nrc"]])}
@@ -942,7 +1053,9 @@ class TestSiteMapping:
                                                                    "description": "ECCS train A",
                                                                    "valid_states": ["OPERATIONAL"]}]})
         messages = {i.message for i in r.report.errors}
-        assert "Work locations not defined in the supplement." in messages
+        logos = _issue(r, "references", "reference checks")[0].items
+        assert any("non-existent location" in i for i in logos)      # LOGOS's validator
+        assert "Work zones not defined in the supplement." in messages
         assert "Plant systems not defined in the supplement." in messages
         assert "System states not listed for that system." in messages
 
@@ -984,10 +1097,17 @@ class TestSupplementAndFiles:
                                     "target_end_date": "2025-04-30", "working_hours_per_day": 20}
         assert _tasks(r)["A"]["window_earliest_start_hours"] == 6
 
+    def test_substitute_crafts_and_consumables_are_checked(self, tmp_path):
+        r = convert_xer(_export(tmp_path, [_task("1", "A", 10)]),
+                        supplement={"task_overrides": {"A": {
+                            "required_consumables": [{"item_id": "GASKET", "quantity": 1}]}}})
+        assert _issue(r, "references", "without stock")[0].items == ["A:GASKET"]
+
     def test_unknown_blocked_activities_are_errors(self, tmp_path):
         r = convert_xer(_export(tmp_path, [_task("1", "A", 10)]),
                         supplement={"task_overrides": {"A": {"blocks_tasks": ["NOPE"]}}})
-        assert _issue(r, "references", "blocking unknown")[0].items == ["A->NOPE"]
+        items = _issue(r, "references", "reference checks")[0].items
+        assert "Hold task 'A' blocks non-existent task 'NOPE'" in items
 
     def test_schema_check(self, tmp_path):
         schema = tmp_path / "schema.json"
@@ -1086,7 +1206,11 @@ class TestReader:
 
     def test_the_demo_export(self):
         tables = read_xer(fixture.XER_PATH, "cp1252")
-        assert len(tables["projwbs"]) > 1 and len(tables["taskpred"]) > 89
+        # Every row of every table: the outage's 68 activities and its
+        # level-of-effort activity (69), plus the second project's 3.
+        sizes = {name: len(rows) for name, rows in tables.items()}
+        assert (sizes["project"], sizes["task"], sizes["taskpred"], sizes["projwbs"]) == (2, 72, 93, 16)
+        assert sum(r["proj_id"] == "1001" for r in tables["task"]) == 69
         assert "Unit 1 breaker alignment \u2014 placeholder" in {r["task_name"] for r in tables["task"]}
 
 

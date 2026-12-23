@@ -54,8 +54,10 @@ Mid-outage exports
 With ``duration_basis='remaining'`` the plan is a re-plan from the P6 data
 date (``PROJECT.last_recalc_date``, never earlier than the planned start):
 finished activities and their links are left out, activities in progress keep
-their remaining duration, nothing starts before the data date, and constraint
-dates are measured from it.  A link from a finished activity still holds:
+their remaining duration, and nothing starts before the data date.  The plan
+starts at midnight of the data-date day, so all hours, constraint dates
+included, are measured from that midnight (a constraint at 06:00 the next day,
+with a 14:00 data date, is hour 30, not 16).  A link from a finished activity still holds:
 its successor waits for the actual finish (or start, for start-to-start and
 start-to-finish links) plus the lag.  The plan starts on the data-date day, so hours
 given from the first outage day (supplement task-override windows and restock
@@ -112,6 +114,14 @@ HOLD_POINT_TYPES = ("NRC", "QA", "Engineering", "Operations")
 DEFAULT_MILESTONE_HOURS = 0.001
 DEFAULT_EXCLUDED_TASK_TYPES = ("TT_LOE", "TT_WBS")
 _MILESTONE_TYPES = {"tt_mile", "tt_finmile", "tt_startmile"}
+DEFAULT_HORIZON_DAYS = 60       # limits run this long when the export has no finish date
+
+# Tolerances.  A P6 quantity within _COUNT_TOLERANCE of a whole number is that
+# number (no rounding reported); hours and calendar factors within
+# _HOUR_TOLERANCE are equal.
+_COUNT_TOLERANCE = 1e-6
+_HOUR_TOLERANCE = 1e-9
+_END_OF_DAY = timedelta(hours=23, minutes=59, seconds=59)   # a target end date runs to here
 
 # PRISM task fields a site mapping can fill, and where from.
 CODE_FIELDS = ("location_id", "hold_point_type", "wbs_group")
@@ -138,19 +148,52 @@ class ConversionError(ValueError):
 
 @dataclass
 class Issue:
-    level: str          # 'error' | 'warning' | 'info'
+    """One entry of the conversion report.
+
+    Attributes
+    ----------
+    level : {'error', 'warning', 'info'}
+        An error means the plan is wrong or incomplete; a warning, that it
+        approximates P6; info, a note on what was done.
+    category : str
+        Where it applies: ``file``, ``project``, ``activities``, ``calendar``,
+        ``constraints``, ``mapping``, ``resources``, ``links``, ``status``,
+        ``supplement``, ``references`` or ``schema``.
+    message : str
+        What happened, in plain words.
+    items : list of str
+        The activities, links or resources concerned, sorted.
+    """
+
+    level: str
     category: str
     message: str
     items: List[str] = field(default_factory=list)
 
     def to_dict(self) -> JsonDict:
+        """The issue as a JSON-ready dict."""
         return {"level": self.level, "category": self.category, "message": self.message,
                 "items": list(self.items)}
 
 
 @dataclass
 class ConversionReport:
-    """What the conversion did, approximated, dropped or could not resolve."""
+    """What the conversion did, approximated, dropped or could not resolve.
+
+    Attributes
+    ----------
+    source : str
+        Path of the export.
+    encoding : str
+        Encoding the export was read with.
+    project : str
+        The converted project (``proj_short_name``).
+    issues : list of Issue
+        Errors, warnings and notes, in the order they were found.
+    counts : dict
+        Sizes of the plan (``activities``, ``links``, ``crews``, ...) and of
+        what was left out.
+    """
 
     source: str = ""
     encoding: str = ""
@@ -159,17 +202,21 @@ class ConversionReport:
     counts: Dict[str, int] = field(default_factory=dict)
 
     def add(self, level: str, category: str, message: str, items: Iterable[str] = ()) -> None:
+        """Record an issue; ``items`` are de-duplicated and sorted."""
         self.issues.append(Issue(level, category, message, sorted({str(i) for i in items})))
 
     def _of(self, level: str) -> List[Issue]:
+        """Issues of one level."""
         return [i for i in self.issues if i.level == level]
 
     @property
     def errors(self) -> List[Issue]:
+        """Issues that make the plan wrong or incomplete."""
         return self._of("error")
 
     @property
     def warnings(self) -> List[Issue]:
+        """Issues where the plan approximates P6."""
         return self._of("warning")
 
     @property
@@ -178,11 +225,16 @@ class ConversionReport:
         return not self.errors
 
     def to_dict(self) -> JsonDict:
+        """The report as a JSON-ready dict (what ``--report`` writes)."""
         return {"source": self.source, "encoding": self.encoding, "project": self.project,
                 "ok": self.ok, "counts": dict(self.counts),
                 "issues": [i.to_dict() for i in self.issues]}
 
     def summary(self) -> str:
+        """A plain-text summary: counts, then errors, warnings and notes.
+
+        Each issue lists at most eight of its items.
+        """
         c = self.counts
         lines = [
             f"P6 -> PRISM conversion of {self.project or '?'} "
@@ -202,6 +254,16 @@ class ConversionReport:
 
 @dataclass
 class Conversion:
+    """The result of :func:`convert_xer`.
+
+    Attributes
+    ----------
+    plan : dict
+        The PRISM plan, in the ``outage_schema.json`` format.
+    report : ConversionReport
+        What was converted, approximated or left out.
+    """
+
     plan: JsonDict
     report: ConversionReport
 
@@ -214,12 +276,28 @@ class Conversion:
 class SiteMapping:
     """Where a site keeps plant fields in its P6 export.
 
-    ``activity_codes``: PRISM field → P6 activity code type name (the code
-    value's short name is used).  ``task_udfs``: PRISM field → activity UDF
-    label.  ``wbs_group``: ``{"source": "wbs", "level": n}`` to use the WBS
-    element ``n`` levels below the project node (WBS groups are a scheduling
-    rule in PRISM, so this is off unless asked for).  ``resource_types``: P6
-    resource type → ``crew`` / ``equipment`` / ``consumable`` / ``ignore``.
+    Attributes
+    ----------
+    activity_codes : dict
+        PRISM field to P6 activity code type name; the code value's short
+        name is used.  Fields allowed: :data:`CODE_FIELDS`.
+    task_udfs : dict
+        PRISM field to activity UDF label.  Fields allowed:
+        :data:`UDF_FIELDS`.
+    wbs_group : dict, optional
+        ``{"source": "wbs", "level": n}`` to use the WBS element ``n`` levels
+        below the project node as the PRISM WBS group.  WBS groups are a
+        scheduling rule in PRISM, so this is off unless asked for.
+    resource_types : dict
+        P6 resource type to ``crew``, ``equipment``, ``consumable`` or
+        ``ignore``; merged over :data:`DEFAULT_RESOURCE_TYPES`.
+    excluded_task_types : tuple of str
+        P6 activity types left out (default level of effort and WBS summary).
+
+    Raises
+    ------
+    ValueError
+        If a field cannot be filled, is mapped twice, or a value is invalid.
     """
 
     activity_codes: Dict[str, str] = field(default_factory=dict)
@@ -229,6 +307,7 @@ class SiteMapping:
     excluded_task_types: Tuple[str, ...] = DEFAULT_EXCLUDED_TASK_TYPES
 
     def __post_init__(self) -> None:
+        """Check the mapping; ``ValueError`` names what is wrong."""
         bad = set(self.activity_codes) - set(CODE_FIELDS)
         if bad:
             raise ValueError(f"activity_codes cannot fill {sorted(bad)}; allowed: {CODE_FIELDS}")
@@ -253,6 +332,7 @@ class SiteMapping:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "SiteMapping":
+        """A mapping from its JSON form; unknown keys raise ``ValueError``."""
         known = {"activity_codes", "task_udfs", "wbs_group", "resource_types",
                  "excluded_task_types", "description"}
         bad = set(data) - known
@@ -264,7 +344,10 @@ class SiteMapping:
         return cls(**kwargs)
 
     @classmethod
-    def load(cls, mapping: Union[None, "SiteMapping", Mapping[str, Any], PathLike]) -> "SiteMapping":
+    def load(
+        cls, mapping: Union[None, "SiteMapping", Mapping[str, Any], PathLike]
+    ) -> "SiteMapping":
+        """A mapping from None (the default), a mapping, a dict or a JSON file path."""
         if mapping is None:
             return cls()
         if isinstance(mapping, SiteMapping):
@@ -275,6 +358,7 @@ class SiteMapping:
 
 
 def _load_supplement(supplement: Union[None, Mapping[str, Any], PathLike]) -> JsonDict:
+    """The plant supplement from None, a dict or a JSON file path; checked for unknown keys."""
     if supplement is None:
         return {}
     if isinstance(supplement, Mapping):
@@ -299,6 +383,7 @@ def _load_supplement(supplement: Union[None, Mapping[str, Any], PathLike]) -> Js
 # ---------------------------------------------------------------------------
 
 def _detect_encoding(path: Path) -> str:
+    """UTF-8 (with or without a byte-order mark) if the file decodes as it, else Windows-1252."""
     raw = path.read_bytes()
     if raw.startswith(b"\xef\xbb\xbf"):
         return "utf-8-sig"
@@ -309,7 +394,20 @@ def _detect_encoding(path: Path) -> str:
         return "cp1252"
 
 
+def _undecodable(path: Path, encoding: str) -> int:
+    """How many bytes of ``path`` do not decode as ``encoding``.
+
+    They are read as U+FFFD.  Windows-1252 leaves five bytes undefined
+    (0x81, 0x8D, 0x8F, 0x90, 0x9D), so even a file detected as Windows-1252
+    can have some.  A U+FFFD already in the file is not counted.
+    """
+    raw = path.read_bytes()
+    return (raw.decode(encoding, errors="replace").count("\ufffd")
+            - raw.decode(encoding, errors="ignore").count("\ufffd"))
+
+
 def _clean(value: Any) -> Optional[str]:
+    """An XER cell as stripped text, or None when empty."""
     if value is None:
         return None
     if isinstance(value, float) and math.isnan(value):
@@ -319,6 +417,7 @@ def _clean(value: Any) -> Optional[str]:
 
 
 def _num(value: Any) -> Optional[float]:
+    """An XER cell as a float, or None when empty or not a number."""
     text = _clean(value)
     if text is None:
         return None
@@ -329,6 +428,7 @@ def _num(value: Any) -> Optional[float]:
 
 
 def _parse_dt(value: Any) -> Optional[datetime]:
+    """An XER date (``YYYY-MM-DD HH:MM`` and similar forms), or None."""
     text = _clean(value)
     if text is None:
         return None
@@ -362,12 +462,22 @@ def read_xer(path: PathLike, encoding: str = "utf-8",
 
     Parameters
     ----------
+    path : str or Path
+        The export.
+    encoding : str, optional
+        Text encoding (default UTF-8); bytes that do not decode are read as
+        U+FFFD.
     problems : list of str, optional
         Signs of a truncated or damaged file are appended here: no ``%E``
         end marker, rows outside a table or before its fields, rows with more
         cells than fields (the extra cells are dropped), and lines that are
         none of the above.  Rows with fewer cells are padded with ``None``, as
         P6 leaves trailing empty cells out.
+
+    Returns
+    -------
+    dict
+        Table name to its rows, each row a dict from field name to cell text.
     """
     tables: Dict[str, List[JsonDict]] = {}
     name: Optional[str] = None
@@ -410,12 +520,19 @@ def read_xer(path: PathLike, encoding: str = "utf-8",
 
 
 def _rows(tables: Mapping[str, List[JsonDict]], name: str) -> List[JsonDict]:
+    """The rows of one table (lower-case name), or an empty list."""
     return tables.get(name, [])
 
 
+def _round_half_up(value: float) -> int:
+    """Nearest whole number, halves rounded up (``round`` would round 2.5 to 2)."""
+    return int(math.floor(value + 0.5))
+
+
 def _count(value: float, what: str, task: str, rounded: List[str]) -> int:
-    n = int(math.floor(value + 0.5))
-    if abs(value - n) > 1e-6:
+    """A P6 quantity as a whole count of at least 1; a rounding is noted in ``rounded``."""
+    n = _round_half_up(value)
+    if abs(value - n) > _COUNT_TOLERANCE:
         rounded.append(f"{task}:{what}={_tidy(value)}")
     return max(n, 1)
 
@@ -437,11 +554,22 @@ def convert_xer(
     add_start_end: bool = True,
     validate: bool = True,
     schema: Optional[PathLike] = None,
+    encoding: Optional[str] = None,
 ) -> Conversion:
     """Convert a P6 XER export to a PRISM plan.
 
     Parameters
     ----------
+    xer : str or Path
+        The P6 export.
+    mapping : SiteMapping, dict or path, optional
+        Where the site keeps plant fields in P6 (see :class:`SiteMapping`);
+        without it only standard P6 content is converted.
+    supplement : dict or path, optional
+        Plant data P6 does not hold: ``locations``, ``plant_systems``,
+        ``safety_functions``, ``consumables``, per-crew and per-equipment
+        fields (``resources``, ``equipment``), ``outage`` fields and
+        ``task_overrides``.
     project : str, optional
         Project ID (``proj_short_name``) or internal ``proj_id`` to convert
         when the file holds several projects.
@@ -476,6 +604,25 @@ def convert_xer(
     schema : path, optional
         Schema to check against (default: ``outage_schema.json`` next to this
         module).
+    encoding : str, optional
+        Text encoding of the export.  By default UTF-8 is used when the file
+        decodes as UTF-8, else Windows-1252 (P6's usual encoding).  Bytes that
+        do not decode are read as U+FFFD and counted in a warning.
+
+    Returns
+    -------
+    Conversion
+        The plan and the report.  The plan is returned even when the report
+        has errors; check ``report.ok``.
+
+    Raises
+    ------
+    ConversionError
+        If the export cannot be converted at all: no such file, no TASK
+        table, several projects and none chosen, no outage start, or (with
+        ``non_fs_links='error'``) a link LOGOS cannot represent.
+    ValueError
+        For an invalid option, mapping or supplement, or an unknown encoding.
     """
     if non_fs_links not in NON_FS_POLICIES:
         raise ValueError(f"non_fs_links must be one of {NON_FS_POLICIES}")
@@ -493,11 +640,21 @@ def convert_xer(
 
     if not path.is_file():
         raise ConversionError(f"no such file: {path}")
-    report.encoding = _detect_encoding(path)
+    report.encoding = encoding or _detect_encoding(path)
+    try:
+        bad_bytes = _undecodable(path, report.encoding)
+    except LookupError:
+        raise ValueError(f"unknown encoding {report.encoding!r}") from None
+    if bad_bytes:
+        report.add("warning", "file", f"{bad_bytes} byte(s) do not decode as {report.encoding} and "
+                   "were read as U+FFFD; check activity names and codes, or pass the export's "
+                   "encoding.")
     with path.open("r", encoding=report.encoding, errors="replace") as fh:
         first = fh.readline()
     if not first.startswith("ERMHDR"):
-        report.add("warning", "file", "The file has no ERMHDR header line; it may not be a P6 XER export.")
+        report.add(
+            "warning", "file", "The file has no ERMHDR header line; it may not be a P6 XER export."
+        )
     file_problems: List[str] = []
     tables = read_xer(path, report.encoding, file_problems)
     for msg in file_problems:
@@ -510,7 +667,9 @@ def convert_xer(
     task_rows_all = _rows(tables, "task")
     if projects:
         if project is not None:
-            chosen = [p for p in projects if project in (p.get("proj_short_name"), p.get("proj_id"))]
+            chosen = [
+                p for p in projects if project in (p.get("proj_short_name"), p.get("proj_id"))
+            ]
             if not chosen:
                 raise ConversionError(
                     f"project {project!r} not in the file; it holds "
@@ -525,13 +684,17 @@ def convert_xer(
     else:
         ids = sorted({t.get("proj_id") for t in task_rows_all})
         if len(ids) > 1 and project is None:
-            raise ConversionError(f"activities from several projects {ids}; choose one with project=")
+            raise ConversionError(
+                f"activities from several projects {ids}; choose one with project="
+            )
         proj = {"proj_id": project or (ids[0] if ids else None)}
         report.add("warning", "project", "No PROJECT table; outage dates come from the activities.")
     proj_id = proj.get("proj_id")
     outage_id = proj.get("proj_short_name") or str(proj_id)
     report.project = outage_id
-    task_rows = [t for t in task_rows_all if t.get("proj_id") == proj_id] if proj_id else task_rows_all
+    task_rows = (
+        [t for t in task_rows_all if t.get("proj_id") == proj_id] if proj_id else task_rows_all
+    )
     if not task_rows:
         raise ConversionError(f"project {outage_id} has no activities")
 
@@ -549,6 +712,7 @@ def convert_xer(
         return 1.0
 
     def calendar_label(clndr_id: Optional[str]) -> str:
+        """The calendar's name and hours, for the report."""
         cal = calendars.get(clndr_id) or {}
         parts = [f"{_tidy(_num(cal.get(k)))} h/{unit}" for k, unit in
                  (("day_hr_cnt", "day"), ("week_hr_cnt", "week")) if _num(cal.get(k))]
@@ -561,7 +725,7 @@ def convert_xer(
     replan = duration_basis == "remaining"
     data_date = _parse_dt(proj.get("last_recalc_date"))
     start_dt = _parse_dt(outage_extra.get("start_date")) or _parse_dt(proj.get("plan_start_date"))
-    first_start = start_dt                 # the start that supplement and user-field hours count from
+    first_start = start_dt  # the start that supplement and user-field hours count from
     if replan:
         if data_date is None:
             raise ConversionError("duration_basis='remaining' needs the P6 data date "
@@ -576,7 +740,9 @@ def convert_xer(
     if start_dt is None:
         starts = [d for d in (_parse_dt(t.get("target_start_date")) for t in task_rows) if d]
         if not starts:
-            raise ConversionError("no outage start: PROJECT.plan_start_date and activity dates are empty")
+            raise ConversionError(
+                "no outage start: PROJECT.plan_start_date and activity dates are empty"
+            )
         start_dt = min(starts)
         report.add("warning", "outage", "PROJECT.plan_start_date is empty; the outage starts "
                    "on the earliest activity start.")
@@ -622,11 +788,16 @@ def convert_xer(
                    f"{outage['start_date']}: the plan starts at midnight and no work starts before "
                    f"hour {_tidy(start_offset)}.")
     if replan:
-        report.add("info", "status", f"Re-plan from the P6 data date {data_date.strftime('%Y-%m-%d %H:%M')}: "
-                   f"the plan starts on {outage['start_date']} and no work starts before hour "
-                   f"{_tidy(replan_offset)}.")
+        report.add(
+            "info",
+            "status",
+            f"Re-plan from the P6 data date {data_date.strftime('%Y-%m-%d %H:%M')}: "
+            f"the plan starts on {outage['start_date']} and no work starts before hour "
+            f"{_tidy(replan_offset)}.",
+        )
 
     def hours_from_start(value: Any) -> Optional[float]:
+        """Hours from the outage start to an XER date, or None."""
         dt = _parse_dt(value)
         return None if dt is None else (dt - origin).total_seconds() / 3600.0
 
@@ -635,6 +806,7 @@ def convert_xer(
            if not proj_id or w.get("proj_id") in (None, proj_id)}
 
     def wbs_path(wbs_id: Optional[str]) -> List[JsonDict]:
+        """WBS elements from the project node down to ``wbs_id``."""
         chain, seen = [], set()
         while wbs_id in wbs and wbs_id not in seen:
             seen.add(wbs_id)
@@ -645,7 +817,9 @@ def convert_xer(
             wbs_id = node.get("parent_wbs_id")
         return list(reversed(chain))        # root first
 
-    code_types = {c.get("actv_code_type_id"): c.get("actv_code_type") for c in _rows(tables, "actvtype")}
+    code_types = {
+        c.get("actv_code_type_id"): c.get("actv_code_type") for c in _rows(tables, "actvtype")
+    }
     codes = {c.get("actv_code_id"): (c.get("actv_code_type_id"), c.get("short_name"))
              for c in _rows(tables, "actvcode")}
     task_codes: Dict[str, Dict[str, str]] = defaultdict(dict)
@@ -665,12 +839,18 @@ def convert_xer(
         if value is None:
             value = uv.get("udf_text") or uv.get("udf_date")
         if value is not None:
-            task_udfs[uv.get("fk_id")][utype.get("udf_type_label") or utype.get("udf_type_name")] = value
+            task_udfs[uv.get("fk_id")][
+                utype.get("udf_type_label") or utype.get("udf_type_name")
+            ] = value
 
     missing_codes = [n for n in site.activity_codes.values() if n not in set(code_types.values())]
     if missing_codes:
-        report.add("warning", "mapping", "Activity code types in the mapping are not in the export.",
-                   missing_codes)
+        report.add(
+            "warning",
+            "mapping",
+            "Activity code types in the mapping are not in the export.",
+            missing_codes,
+        )
     labels = {u.get("udf_type_label") or u.get("udf_type_name") for u in udf_types.values()
               if (u.get("table_name") or "").upper() == "TASK"}
     missing_udfs = [n for n in site.task_udfs.values() if n not in labels]
@@ -688,6 +868,7 @@ def convert_xer(
     tasks: Dict[str, JsonDict] = {}
     durations: Dict[str, float] = {}
     milestones, zero_length, in_progress, complete, duplicates = [], [], [], [], []
+    duplicate_p6: Dict[str, str] = {}                           # dropped copies: P6 id -> code
     short_calendars: Dict[str, List[str]] = defaultdict(list)    # label -> activities
     factor_of: Dict[str, float] = {}                              # activity -> calendar factor
     calendar_factor_by_label: Dict[str, float] = {}
@@ -704,6 +885,7 @@ def convert_xer(
             continue
         if code in tasks:
             duplicates.append(code)
+            duplicate_p6[p6_id] = code
             continue
         status = (row.get("status_code") or "").lower()
         if replan and status == "tk_complete":
@@ -741,7 +923,7 @@ def convert_xer(
         clndr = row.get("clndr_id") or project_calendar
         factor = calendar_factor(clndr)
         factor_of[code] = factor
-        if factor > 1.0 + 1e-9 and hours > 0:
+        if factor > 1.0 + _HOUR_TOLERANCE and hours > 0:
             short_calendars[calendar_label(clndr)].append(code)
             calendar_factor_by_label[calendar_label(clndr)] = factor
         durations[code] = hours if hours > 0 else float(milestone_hours)   # working hours
@@ -782,7 +964,9 @@ def convert_xer(
                 found.append((fld, value))
         for fld, value in found:
             if fld == "hold_point_type":
-                matched = next((h for h in HOLD_POINT_TYPES if h.lower() == str(value).lower()), None)
+                matched = next(
+                    (h for h in HOLD_POINT_TYPES if h.lower() == str(value).lower()), None
+                )
                 if matched is None:
                     bad_holds.append(f"{code}={value}")
                 else:
@@ -831,7 +1015,9 @@ def convert_xer(
                 constraint_notes["Finish on or after converted to start on or after "
                                  "(date - duration)"].append(code)
             elif ctype == "ALAP":
-                constraint_notes["'As late as possible' has no PRISM equivalent; ignored"].append(code)
+                constraint_notes["'As late as possible' has no PRISM equivalent; ignored"].append(
+                    code
+                )
             else:
                 constraint_notes[f"Unknown constraint type '{ctype}'; ignored"].append(code)
         if earliest:
@@ -843,7 +1029,9 @@ def convert_xer(
         if latest:
             lf = min(latest)
             if lf <= 0:
-                constraint_notes["Finish constraint at or before the outage start; ignored"].append(code)
+                constraint_notes["Finish constraint at or before the outage start; ignored"].append(
+                    code
+                )
             else:
                 optional["window_latest_finish_hours"] = _tidy(lf)
 
@@ -855,13 +1043,19 @@ def convert_xer(
         report.add("info", "activities", "Level-of-effort / WBS-summary activities left out "
                    "(they do not drive the schedule).", excluded_p6.values())
     if duplicates:
-        report.add("error", "activities", "Duplicate activity IDs; later copies left out.", duplicates)
+        report.add(
+            "error", "activities", "Duplicate activity IDs; later copies left out.", duplicates
+        )
     if milestones:
         report.add("info", "activities", f"Milestones given {_tidy(milestone_hours)} h "
                    "(the plan format needs a positive duration).", milestones)
     if zero_length:
-        report.add("warning", "activities", f"Activities with no duration given {_tidy(milestone_hours)} h.",
-                   zero_length)
+        report.add(
+            "warning",
+            "activities",
+            f"Activities with no duration given {_tidy(milestone_hours)} h.",
+            zero_length,
+        )
     if in_progress or complete:
         if not replan:
             report.add("warning", "status", "Activities already started or finished in P6; planned "
@@ -872,25 +1066,37 @@ def convert_xer(
                 report.add("info", "status", "Remaining durations used for activities in progress.",
                            in_progress)
             if complete:
-                report.add("info", "status", "Finished activities left out, with their links.", complete)
+                report.add(
+                    "info", "status", "Finished activities left out, with their links.", complete
+                )
     for msg, ids in unread.items():
         report.add("warning", "activities", msg + ".", ids)
     for cal, ids in short_calendars.items():
         if calendar == "elapsed":
-            report.add("warning", "calendar",
-                       f"Activities on calendar {cal}: durations and lags stretched to elapsed time "
-                       f"(x{_tidy(round(calendar_factor_by_label[cal], 4))}), spreading the work "
-                       "evenly over the week; which hours and days are worked is not modelled.", ids)
+            report.add(
+                "warning",
+                "calendar",
+                f"Activities on calendar {cal}: durations and lags stretched to elapsed time "
+                f"(x{_tidy(round(calendar_factor_by_label[cal], 4))}), spreading the work "
+                "evenly over the week; which hours and days are worked is not modelled.",
+                ids,
+            )
         else:
-            report.add("warning", "calendar",
-                       f"Activities on calendar {cal}: P6 durations and lags are working hours on "
-                       "that calendar, but PRISM runs work around the clock, so these finish sooner "
-                       "than in P6 (calendar='elapsed' stretches them to elapsed time).", ids)
+            report.add(
+                "warning",
+                "calendar",
+                f"Activities on calendar {cal}: P6 durations and lags are working hours on "
+                "that calendar, but PRISM runs work around the clock, so these finish sooner "
+                "than in P6 (calendar='elapsed' stretches them to elapsed time).",
+                ids,
+            )
     for note, ids in constraint_notes.items():
         report.add("warning" if "ignored" in note or "treated" in note else "info",
                    "constraints", note + ".", ids)
     if bad_values:
-        report.add("error", "mapping", "UDF values that could not be read; field left out.", bad_values)
+        report.add(
+            "error", "mapping", "UDF values that could not be read; field left out.", bad_values
+        )
     if bad_holds:
         report.add("error", "mapping", f"Hold-point codes not in {list(HOLD_POINT_TYPES)}; "
                    "not marked as hold points.", bad_holds)
@@ -906,10 +1112,12 @@ def convert_xer(
     categories = {k.upper(): v for k, v in site.resource_types.items()}
 
     def category(r: JsonDict) -> Optional[str]:
+        """The PRISM category of a P6 resource (by ``rsrc_type``), or None."""
         t = (r.get("rsrc_type") or "").upper()
         return categories.get(t) or categories.get("RT_" + t)
 
     def pool_of(a: JsonDict) -> Optional[Tuple[str, str]]:
+        """The resource, or the role when no resource is named, an assignment draws on."""
         if a.get("rsrc_id") is not None:
             return ("rsrc", a.get("rsrc_id"))
         if a.get("role_id") is not None:
@@ -917,6 +1125,7 @@ def convert_xer(
         return None
 
     def pool_name(pool: Tuple[str, str]) -> str:
+        """The crew or equipment name of a pool: its P6 short name."""
         kind, pid = pool
         row = (rsrc if kind == "rsrc" else roles).get(pid) or {}
         return (row.get("rsrc_short_name") if kind == "rsrc" else row.get("role_short_name")) or pid
@@ -973,7 +1182,9 @@ def convert_xer(
             if replan and _num(a.get("remain_qty")) is not None:
                 qty = _num(a.get("remain_qty"))       # what is still to be used
             else:
-                qty = next((q for q in (_num(a.get(k)) for k in ("target_qty", "remain_qty")) if q), 0.0)
+                qty = next(
+                    (q for q in (_num(a.get(k)) for k in ("target_qty", "remain_qty")) if q), 0.0
+                )
             if qty <= 0:
                 continue
             entry = {"item_id": name, "quantity_needed": _count(qty, name, code, rounded)}
@@ -1001,47 +1212,69 @@ def convert_xer(
         demand[pool] += n
         used[pool] = cat
     if rounded:
-        report.add("warning", "resources", "Units per hour rounded to whole workers / items.", rounded)
+        report.add(
+            "warning", "resources", "Units per hour rounded to whole workers / items.", rounded
+        )
     if merged:
-        report.add("info", "resources", "Several assignments of one resource to an activity added up.",
-                   merged)
+        report.add(
+            "info",
+            "resources",
+            "Several assignments of one resource to an activity added up.",
+            merged,
+        )
     if unknown_rsrc:
-        report.add("error", "resources", "Assignments to resources or roles not in the export; left out.",
-                   unknown_rsrc)
+        report.add(
+            "error",
+            "resources",
+            "Assignments to resources or roles not in the export; left out.",
+            unknown_rsrc,
+        )
     if unknown_type:
         report.add("warning", "resources", "Resources of a type the mapping does not cover; their "
                    "assignments are left out.", unknown_type)
     if role_crews:
-        report.add("info", "resources", "Assignments made to a role (no resource named) become crews "
-                   "named after the role.", role_crews)
+        report.add(
+            "info",
+            "resources",
+            "Assignments made to a role (no resource named) become crews " "named after the role.",
+            role_crews,
+        )
     unused = sorted(pool_name(p) for p in only_excluded if p not in used)
     if unused:
-        report.add("info", "resources", "Resources assigned only to left-out activities; not in the plan.",
-                   unused)
+        report.add(
+            "info",
+            "resources",
+            "Resources assigned only to left-out activities; not in the plan.",
+            unused,
+        )
 
     # Limits over time: RSRCRATE for resources, ROLELIMIT (or ROLERATE rows that
     # carry max_qty_per_hr) for roles.
     rates: Dict[Tuple[str, str], List[Tuple[datetime, float]]] = defaultdict(list)
-    for kind, table_name, id_key in (("rsrc", "rsrcrate", "rsrc_id"), ("role", "rolelimit", "role_id"),
-                                     ("role", "rolerate", "role_id")):
-        if kind == "role" and table_name == "rolerate" and any(k[0] == "role" for k in rates):
-            continue                    # ROLELIMIT already gave the role limits
+    with_rolelimit = {rr.get("role_id") for rr in _rows(tables, "rolelimit")}
+    for kind, table_name, id_key in (
+        ("rsrc", "rsrcrate", "rsrc_id"),
+        ("role", "rolelimit", "role_id"),
+        ("role", "rolerate", "role_id"),
+    ):
         for rr in _rows(tables, table_name):
+            if table_name == "rolerate" and rr.get(id_key) in with_rolelimit:
+                continue                # ROLELIMIT gives this role's limits
             dt = _parse_dt(rr.get("start_date"))
             qty = _num(rr.get("max_qty_per_hr"))
             if dt is not None and qty is not None:
                 rates[(kind, rr.get(id_key))].append((dt, qty))
     if end_date is not None:
-        horizon_end = datetime.combine(end_date, datetime.min.time()) + timedelta(hours=23, minutes=59,
-                                                                                seconds=59)
+        horizon_end = datetime.combine(end_date, datetime.min.time()) + _END_OF_DAY
     else:
         finishes = [d for d in (_parse_dt(t.get("target_end_date")) for t in task_rows) if d]
-        horizon_end = max(finishes) if finishes else origin + timedelta(days=60)
+        horizon_end = max(finishes) if finishes else origin + timedelta(days=DEFAULT_HORIZON_DAYS)
         report.add("info", "outage", "No target end date (PROJECT.plan_end_date) in the export; "
                    f"crew and equipment limits run to {horizon_end.strftime('%Y-%m-%d %H:%M')}.")
     no_limit, zero_limit, rate_rounded, late_limit = [], [], [], []
 
     def periods(pool: Tuple[str, str], count_key: str) -> List[JsonDict]:
+        """Availability periods of a pool from its P6 limit rows, clipped to the outage."""
         rows = sorted(rates.get(pool, []))
         name = pool_name(pool)
         out = []
@@ -1050,8 +1283,8 @@ def convert_xer(
             begin = max(dt, origin)
             if stop <= begin or begin >= horizon_end or qty <= 0:
                 continue
-            n = int(math.floor(qty + 0.5))
-            if abs(qty - n) > 1e-6:
+            n = _round_half_up(qty)
+            if abs(qty - n) > _COUNT_TOLERANCE:
                 rate_rounded.append(name)
             out.append({"start_date": begin.strftime(_OUT_DATETIME),
                         "end_date": min(stop, horizon_end).strftime(_OUT_DATETIME),
@@ -1100,14 +1333,19 @@ def convert_xer(
         report.add("warning", "resources", "A role and a resource share a short name; both are one "
                    "crew, with the resource's limits.", clashes)
     if no_limit:
-        report.add("warning", "resources", "No limit in P6 (RSRCRATE / ROLELIMIT); capacity set to the "
-                   "total demand, so these never constrain the schedule.", no_limit)
+        report.add(
+            "warning",
+            "resources",
+            "No limit in P6 (RSRCRATE / ROLELIMIT); capacity set to the "
+            "total demand, so these never constrain the schedule.",
+            no_limit,
+        )
     rsrc_cals, shifts = defaultdict(list), []
     for (kind, pid), cat in used.items():
         r = rsrc.get(pid) if kind == "rsrc" else None
         if r is None or cat == "consumable":
             continue
-        if calendar_factor(r.get("clndr_id")) > 1.0 + 1e-9:
+        if calendar_factor(r.get("clndr_id")) > 1.0 + _HOUR_TOLERANCE:
             rsrc_cals[calendar_label(r.get("clndr_id"))].append(pool_name((kind, pid)))
         if r.get("shift_id"):
             shifts.append(pool_name((kind, pid)))
@@ -1123,8 +1361,13 @@ def convert_xer(
                    "apply the earliest row from the start; check the resource's units table).",
                    late_limit)
     if zero_limit:
-        report.add("warning", "resources", "Assigned, but the P6 limit is zero for the whole outage; "
-                   "activities needing these cannot be scheduled.", zero_limit)
+        report.add(
+            "warning",
+            "resources",
+            "Assigned, but the P6 limit is zero for the whole outage; "
+            "activities needing these cannot be scheduled.",
+            zero_limit,
+        )
     if rate_rounded:
         report.add("warning", "resources", "Resource limits rounded to whole units.",
                    rate_rounded)
@@ -1132,13 +1375,18 @@ def convert_xer(
                                 ("equipment", extra_eq, {e["equipment_id"] for e in equipment})):
         stray = sorted(set(given) - present)
         if stray:
-            report.add("warning", "supplement", f"Supplement {key} not used by any activity.", stray)
+            report.add(
+                "warning", "supplement", f"Supplement {key} not used by any activity.", stray
+            )
 
     # ── Links ────────────────────────────────────────────────────────────
     links: Dict[Tuple[str, str], float] = {}
     to_excluded, external, leads, converted, dropped, duplicate_links = [], [], [], [], [], []
+    to_duplicate: List[str] = []
     satisfied, out_of_sequence = 0, []
-    started = set(in_progress)
+    # Progress, for the out-of-sequence check.  (A re-plan has already left
+    # finished work out, above, so only in-progress work meets the check.)
+    started = set(in_progress) | set(complete)
     releases: Dict[str, float] = {}             # re-plan: earliest start set by finished work
     released, no_actuals = [], []
 
@@ -1159,7 +1407,7 @@ def convert_xer(
         release = (anchor - origin).total_seconds() / 3600.0 + lag
         if ltype in ("FF", "SF"):                   # on the successor's finish
             release -= float(tasks[succ]["duration"])
-        if release > start_offset + 1e-9:
+        if release > start_offset + _HOUR_TOLERANCE:
             releases[succ] = max(releases.get(succ, 0.0), release)
             released.append(f"{pred}->{succ} {ltype}{'+' if lag >= 0 else ''}{_tidy(lag)}h: "
                             f"from hour {_tidy(release)}")
@@ -1174,6 +1422,10 @@ def convert_xer(
         if succ_p6 in finished_p6:
             if pred_p6 in p6_to_id:                  # finished before its predecessor
                 out_of_sequence.append(f"{p6_to_id[pred_p6]}->{finished_p6[succ_p6]}")
+            continue
+        if succ_p6 in duplicate_p6 or pred_p6 in duplicate_p6:
+            to_duplicate.append(f"{duplicate_p6.get(pred_p6, p6_to_id.get(pred_p6, pred_p6))}->"
+                                f"{duplicate_p6.get(succ_p6, p6_to_id.get(succ_p6, succ_p6))}")
             continue
         if succ_p6 in excluded_p6 or pred_p6 in excluded_p6:
             to_excluded.append(f"{excluded_p6.get(pred_p6, p6_to_id.get(pred_p6, pred_p6))}->"
@@ -1210,35 +1462,60 @@ def convert_xer(
             f"{len(converted)} link(s) are not finish-to-start (e.g. {converted[0]}); LOGOS has no "
             "such link. Convert with non_fs_links='fs' or 'drop'.")
     if converted:
-        report.add("warning", "links", "Start-to-start / finish-to-finish / start-to-finish links "
-                   "converted to finish-to-start with the same lag; the plan may be longer than P6's.",
-                   converted)
+        report.add(
+            "warning",
+            "links",
+            "Start-to-start / finish-to-finish / start-to-finish links "
+            "converted to finish-to-start with the same lag; the plan may be longer than P6's.",
+            converted,
+        )
     if dropped:
         report.add("warning", "links", "Start-to-start / finish-to-finish / start-to-finish links "
                    "left out; the plan may be shorter than P6's.", dropped)
     if leads:
-        report.add("warning", "links", "Negative lags (leads) set to 0; the plan may be longer than P6's.",
-                   leads)
+        report.add(
+            "warning",
+            "links",
+            "Negative lags (leads) set to 0; the plan may be longer than P6's.",
+            leads,
+        )
     if to_excluded:
         report.add("info", "links", "Links to left-out activities dropped.", to_excluded)
+    if to_duplicate:
+        report.add("error", "activities", "Links to or from a left-out duplicate activity dropped; "
+                   "fix the duplicate IDs in P6 and export again.", to_duplicate)
     if external:
         report.add("warning", "links", "Links to activities in other projects dropped.", external)
     if satisfied:
         report.counts["links_satisfied"] = satisfied
     if out_of_sequence:
-        report.add("warning", "links", "Out-of-sequence progress: work started or finished before its "
-                   "predecessor; links from unfinished predecessors are kept, so LOGOS waits for them.",
-                   out_of_sequence)
+        report.add(
+            "warning",
+            "links",
+            "Out-of-sequence progress: work started or finished before its "
+            "predecessor; links from unfinished predecessors are kept, so LOGOS waits for them.",
+            out_of_sequence,
+        )
     if duplicate_links:
-        report.add("info", "links", "Several links between the same activities merged (largest lag kept).",
-                   duplicate_links)
+        report.add(
+            "info",
+            "links",
+            "Several links between the same activities merged (largest lag kept).",
+            duplicate_links,
+        )
     for (pred, succ), lag in links.items():
-        tasks[pred]["successors"].append(succ if lag == 0 else {"task_id": succ, "lag_hours": _tidy(lag)})
+        tasks[pred]["successors"].append(
+            succ if lag == 0 else {"task_id": succ, "lag_hours": _tidy(lag)}
+        )
     report.counts["links"] = len(links)
 
     # ── START / END ──────────────────────────────────────────────────────
     if add_start_end:
-        has_pred = {s if isinstance(s, str) else s["task_id"] for t in tasks.values() for s in t["successors"]}
+        has_pred = {
+            s if isinstance(s, str) else s["task_id"]
+            for t in tasks.values()
+            for s in t["successors"]
+        }
         added = []
         if "START" not in tasks:
             sources = [t for t in tasks if t not in has_pred]
@@ -1253,14 +1530,21 @@ def convert_xer(
             tasks["END"] = _milestone("END", "Outage end", milestone_hours)
             added.append("END")
         if added:
-            report.add("info", "activities", f"Added {' and '.join(added)} milestones "
-                       f"({_tidy(milestone_hours)} h) linked to the first / last activities.", added)
+            report.add(
+                "info",
+                "activities",
+                f"Added {' and '.join(added)} milestones "
+                f"({_tidy(milestone_hours)} h) linked to the first / last activities.",
+                added,
+            )
 
     # ── Supplement: task overrides, plant lists ──────────────────────────
     overrides = extra.get("task_overrides", {})
     stray = sorted(set(overrides) - set(tasks))
     if stray:
-        report.add("warning", "supplement", "Task overrides for activities not in the export.", stray)
+        report.add(
+            "warning", "supplement", "Task overrides for activities not in the export.", stray
+        )
     for tid, fields in overrides.items():
         if tid in tasks:
             fields = copy.deepcopy(fields)
@@ -1272,14 +1556,20 @@ def convert_xer(
     #    date), nor before a finished predecessor's link allows ───────────
     floors = dict(releases)
     if start_offset > 0:
-        has_pred = {s if isinstance(s, str) else s["task_id"] for t in tasks.values() for s in t["successors"]}
+        has_pred = {
+            s if isinstance(s, str) else s["task_id"]
+            for t in tasks.values()
+            for s in t["successors"]
+        }
         for tid in tasks:
             if tid not in has_pred:
                 floors[tid] = max(floors.get(tid, 0.0), start_offset)
     late_windows = []
     for tid, floor in floors.items():
         t = tasks[tid]
-        t["window_earliest_start_hours"] = _tidy(max(float(t.get("window_earliest_start_hours") or 0), floor))
+        t["window_earliest_start_hours"] = _tidy(
+            max(float(t.get("window_earliest_start_hours") or 0), floor)
+        )
         if t.get("time_windows"):
             kept = [{**w, "earliest": _tidy(max(float(w["earliest"]), floor))}
                     for w in t["time_windows"] if float(w["latest"]) > floor]
@@ -1327,6 +1617,7 @@ def convert_xer(
 
 
 def _milestone(task_id: str, description: str, hours: float) -> JsonDict:
+    """A PRISM task for an added START or END milestone."""
     return {"task_id": task_id, "description": description, "duration": float(hours),
             "successors": [], "location_id": None, "is_hold_point": False, "hold_point_type": None,
             "blocks_tasks": [], "required_resources": [], "required_equipment": []}
@@ -1344,14 +1635,17 @@ class _Rebase:
     """
 
     def __init__(self, shift: float, offset: float):
+        """``shift``: hours to move back; ``offset``: hour of the data date."""
         self.shift, self.offset = shift, offset
         self.moved: List[str] = []
         self.closed: Dict[str, List[str]] = defaultdict(list)
 
     def hour(self, h: float) -> float:
+        """An hour moved back by ``shift``, clamped at 0."""
         return max(0.0, float(h) - self.shift)
 
     def windows(self, windows: List[JsonDict], code: str, source: str) -> List[JsonDict]:
+        """Windows moved back, with those already closed dropped."""
         out = []
         for w in windows:
             latest = float(w["latest"]) - self.shift
@@ -1370,7 +1664,9 @@ class _Rebase:
         if fields.get("time_windows"):
             fields["time_windows"] = self.windows(fields["time_windows"], code, "task override")
         if fields.get("window_earliest_start_hours") is not None:
-            fields["window_earliest_start_hours"] = _tidy(self.hour(fields["window_earliest_start_hours"]))
+            fields["window_earliest_start_hours"] = _tidy(
+                self.hour(fields["window_earliest_start_hours"])
+            )
             self.moved.append(code)
         if fields.get("window_latest_finish_hours") is not None:
             lf = float(fields["window_latest_finish_hours"]) - self.shift
@@ -1383,6 +1679,7 @@ class _Rebase:
             self.moved.append(code)
 
     def report(self, report: "ConversionReport") -> None:
+        """Add what was moved and dropped to the report."""
         if self.moved:
             report.add("info", "status", f"Re-plan: hours from the supplement and P6 user fields "
                        f"moved back {_tidy(self.shift)} h to the data-date day.",
@@ -1429,9 +1726,13 @@ def _replan_stock(items: List[JsonDict], consumed: Dict[str, float],
         used = consumed.get(iid, 0.0)
         left = stock + arrived - used
         if arrived or used:
-            report.add("info", "status", f"Re-plan stock of {iid}: {_tidy(stock)} + {_tidy(arrived)} "
-                       f"delivered - {_tidy(used)} used so far = {_tidy(max(left, 0))}.",
-                       consumed_by.get(iid, []))
+            report.add(
+                "info",
+                "status",
+                f"Re-plan stock of {iid}: {_tidy(stock)} + {_tidy(arrived)} "
+                f"delivered - {_tidy(used)} used so far = {_tidy(max(left, 0))}.",
+                consumed_by.get(iid, []),
+            )
         if left <= 0:
             report.add("warning", "status", f"Re-plan stock of {iid} is used up at the data date"
                        + (f" ({_tidy(-left)} more used than was there)" if left < 0 else "")
@@ -1440,8 +1741,13 @@ def _replan_stock(items: List[JsonDict], consumed: Dict[str, float],
             left = _EXHAUSTED_STOCK
         item["total_quantity"] = _tidy(left)
     for iid in sorted(set(consumed) - {i.get("item_id") for i in items}):
-        report.add("warning", "status", f"Re-plan: {_tidy(consumed[iid])} of {iid} used so far, but "
-                   "the supplement gives no stock for it.", consumed_by[iid])
+        report.add(
+            "warning",
+            "status",
+            f"Re-plan: {_tidy(consumed[iid])} of {iid} used so far, but "
+            "the supplement gives no stock for it.",
+            consumed_by[iid],
+        )
 
 
 def _parse_udf(fld: str, value: Any) -> Any:
@@ -1491,18 +1797,38 @@ def _parse_udf(fld: str, value: Any) -> Any:
 
 
 def _check_references(plan: JsonDict, report: ConversionReport) -> None:
-    """Report references the plan cannot resolve and links that form a cycle."""
-    tasks = {t["task_id"]: t for t in plan["tasks"]}
+    """Report references the plan cannot resolve, and links that form a loop.
+
+    LOGOS's :class:`~CPM.validate_outage_data.OutageDataValidator` checks the
+    links, hold-point targets, crafts, equipment, work locations, unique IDs,
+    availability periods and loops; its errors are reported as errors and its
+    warnings as warnings.  The checks it does not make are added here: work
+    zones, plant systems and their states, consumable stock, and substitute
+    crafts.
+    """
+    from .validate_outage_data import OutageDataValidator
+
+    validator = OutageDataValidator(str(SCHEMA_PATH))   # the schema is not used here
+    validator.validate_referential_integrity(plan)
+    if validator.errors:
+        report.add("error", "references", "The plan does not pass LOGOS's reference checks.",
+                   validator.errors)
+    if validator.warnings:
+        report.add("warning", "references", "LOGOS's reference checks warn about the plan.",
+                   validator.warnings)
+
     locations = {loc.get("location_id") for loc in plan.get("locations", [])}
-    systems = {s.get("system_id"): set(s.get("valid_states") or []) for s in plan.get("plant_systems", [])}
+    systems = {
+        s.get("system_id"): set(s.get("valid_states") or []) for s in plan.get("plant_systems", [])
+    }
     items = {c.get("item_id") for c in plan.get("consumables", [])}
     crews = {r["skill_type"] for r in plan["resources"]}
-    equipment = {e["equipment_id"] for e in plan["equipment"]}
     missing: Dict[str, List[str]] = defaultdict(list)
-    for tid, t in tasks.items():
-        for loc in [t.get("location_id")] + list(t.get("zone_ids") or []):
-            if loc and loc not in locations:
-                missing["Work locations not defined in the supplement"].append(f"{tid}:{loc}")
+    for t in plan["tasks"]:
+        tid = t["task_id"]
+        for zone in t.get("zone_ids") or []:
+            if zone and zone not in locations:
+                missing["Work zones not defined in the supplement"].append(f"{tid}:{zone}")
         for req in t.get("required_system_states") or []:
             sid, state = req.get("system_id"), req.get("required_state")
             if sid not in systems:
@@ -1511,44 +1837,15 @@ def _check_references(plan: JsonDict, report: ConversionReport) -> None:
                 missing["System states not listed for that system"].append(f"{tid}:{sid}={state}")
         for c in t.get("required_consumables") or []:
             if c.get("item_id") not in items:
-                missing["Consumables without stock in the supplement"].append(f"{tid}:{c.get('item_id')}")
+                missing["Consumables without stock in the supplement"].append(
+                    f"{tid}:{c.get('item_id')}"
+                )
         for r in t.get("required_resources") or []:
-            for skill in [r.get("skill_type")] + list(r.get("alternative_skill_types") or []):
+            for skill in r.get("alternative_skill_types") or []:
                 if skill not in crews:
-                    missing["Crafts not in the plan's crews"].append(f"{tid}:{skill}")
-        for e in t.get("required_equipment") or []:
-            if e.get("equipment_id") not in equipment:
-                missing["Equipment not in the plan"].append(f"{tid}:{e.get('equipment_id')}")
-        for s in t.get("successors") or []:
-            sid = s if isinstance(s, str) else s.get("task_id")
-            if sid not in tasks:
-                missing["Links to unknown activities"].append(f"{tid}->{sid}")
-        for bid in t.get("blocks_tasks") or []:
-            if bid not in tasks:
-                missing["Hold points blocking unknown activities"].append(f"{tid}->{bid}")
+                    missing["Substitute crafts not in the plan's crews"].append(f"{tid}:{skill}")
     for message, refs in missing.items():
         report.add("error", "references", message + ".", refs)
-
-    # Cycle check (Kahn).
-    indeg = {tid: 0 for tid in tasks}
-    for t in tasks.values():
-        for s in t["successors"]:
-            sid = s if isinstance(s, str) else s["task_id"]
-            if sid in indeg:
-                indeg[sid] += 1
-    ready = [tid for tid, d in indeg.items() if d == 0]
-    seen = 0
-    while ready:
-        tid = ready.pop()
-        seen += 1
-        for s in tasks[tid]["successors"]:
-            sid = s if isinstance(s, str) else s["task_id"]
-            if sid in indeg:
-                indeg[sid] -= 1
-                if indeg[sid] == 0:
-                    ready.append(sid)
-    if seen < len(tasks):
-        report.add("error", "links", "The links form a loop.", [t for t, d in indeg.items() if d > 0])
 
 
 def _check_schema(plan: JsonDict, schema: PathLike, report: ConversionReport) -> None:
@@ -1557,7 +1854,9 @@ def _check_schema(plan: JsonDict, schema: PathLike, report: ConversionReport) ->
 
     spec = json.loads(Path(schema).read_text(encoding="utf-8"))
     problems = []
-    for err in sorted(jsonschema.Draft7Validator(spec).iter_errors(plan), key=lambda e: list(e.path)):
+    for err in sorted(
+        jsonschema.Draft7Validator(spec).iter_errors(plan), key=lambda e: list(e.path)
+    ):
         where = "/".join(str(p) for p in err.path) or "(plan)"
         problems.append(f"{where}: {err.message}")
     if problems:
@@ -1571,6 +1870,19 @@ def _check_schema(plan: JsonDict, schema: PathLike, report: ConversionReport) ->
 # ---------------------------------------------------------------------------
 
 def main(argv: Optional[List[str]] = None) -> int:
+    """Command line: convert an export and print the report summary.
+
+    Parameters
+    ----------
+    argv : list of str, optional
+        Arguments (default ``sys.argv[1:]``); ``--help`` lists them.
+
+    Returns
+    -------
+    int
+        0 for a clean conversion, 1 when the report has errors (the plan is
+        still written), 2 when the export cannot be converted.
+    """
     ap = argparse.ArgumentParser(description="Convert a Primavera P6 XER export to a PRISM plan.")
     ap.add_argument("xer", help="P6 XER export")
     ap.add_argument("--mapping", help="site mapping JSON (codes and UDFs holding plant fields)")
@@ -1581,18 +1893,33 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--calendar", choices=CALENDAR_MODES, default="continuous",
                     help="keep P6 working hours (continuous) or stretch them to elapsed time")
     ap.add_argument("--milestone-hours", type=float, default=DEFAULT_MILESTONE_HOURS)
+    ap.add_argument("--encoding", help="text encoding of the export (default: UTF-8 if it decodes, "
+                    "else Windows-1252)")
     ap.add_argument("--no-start-end", action="store_true", help="do not add START/END milestones")
-    ap.add_argument("--no-validate", action="store_true", help="do not check the plan against the schema")
-    ap.add_argument("--schema", help="schema to check against (default: the bundled outage_schema.json)")
+    ap.add_argument(
+        "--no-validate", action="store_true", help="do not check the plan against the schema"
+    )
+    ap.add_argument(
+        "--schema", help="schema to check against (default: the bundled outage_schema.json)"
+    )
     ap.add_argument("-o", "--out", help="write the plan JSON here (default: stdout)")
     ap.add_argument("--report", help="write the conversion report JSON here")
     args = ap.parse_args(argv)
     try:
-        result = convert_xer(args.xer, args.mapping, args.supplement, project=args.project,
-                             non_fs_links=args.non_fs_links, duration_basis=args.duration_basis,
-                             calendar=args.calendar,
-                             milestone_hours=args.milestone_hours, add_start_end=not args.no_start_end,
-                             validate=not args.no_validate, schema=args.schema)
+        result = convert_xer(
+            args.xer,
+            args.mapping,
+            args.supplement,
+            project=args.project,
+            non_fs_links=args.non_fs_links,
+            duration_basis=args.duration_basis,
+            calendar=args.calendar,
+            milestone_hours=args.milestone_hours,
+            add_start_end=not args.no_start_end,
+            validate=not args.no_validate,
+            schema=args.schema,
+            encoding=args.encoding,
+        )
     except (ConversionError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
