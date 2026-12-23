@@ -31,6 +31,21 @@
           "minimum": 1,
           "maximum": 24,
           "description": "Number of working hours per day"
+        },
+        "source_calendar": {
+          "type": "object",
+          "description": "Information only, not used by the scheduler: the calendar of the schedule this plan was converted from (for example the P6 project calendar) and how its working hours were converted. With conversion 'continuous' the durations are the source's working hours, so on a calendar shorter than 24 x 7 the plan finishes sooner than the source schedule.",
+          "properties": {
+            "name": {"type": "string"},
+            "hours_per_day": {"type": "number", "exclusiveMinimum": 0, "maximum": 24},
+            "hours_per_week": {"type": "number", "exclusiveMinimum": 0, "maximum": 168},
+            "conversion": {
+              "type": "string",
+              "enum": ["elapsed", "continuous"],
+              "description": "'elapsed': durations and lags were stretched to elapsed time; 'continuous': the source's working hours were kept."
+            }
+          },
+          "additionalProperties": false
         }
       },
       "additionalProperties": false

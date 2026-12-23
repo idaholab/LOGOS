@@ -1,0 +1,65 @@
+name: DACKAR integration
+run-name: DACKAR integration tests for ${{ github.ref }}
+on: [push, pull_request]
+
+# Runs LOGOS's DACKAR adapter against a pinned DACKAR commit: the contract
+# tests, DACKAR's Stage E end to end through the adapter, and the emergent-work
+# case study's headline figures (tests/unit_tests/CPM/test_case_study_headlines.py).
+# Those tests skip without DACKAR, so the main LOGOS workflow never runs them.
+#
+# To move the pin: set DACKAR_REF to the new commit, rerun
+#   python doc/demos/rcpsp/emergent_work_case_study/case_study.py
+# with that commit as DACKAR_ROOT, and commit the regenerated results.
+
+concurrency:
+  group: dackar-${{ github.head_ref || github.ref }}
+  cancel-in-progress: true
+
+env:
+  # DACKAR commit with schedule-engine contract version 1.2.
+  DACKAR_REF: 925fcd441ed1a5bed1e9ab2160e4ea75156a46fc
+
+jobs:
+  adapter-and-case-study:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out LOGOS
+        uses: actions/checkout@v4
+
+      - name: Check out DACKAR at the pinned commit
+        uses: actions/checkout@v4
+        with:
+          repository: idaholab/DACKAR
+          ref: ${{ env.DACKAR_REF }}
+          path: DACKAR
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        # LOGOS's pyproject dependencies, plus what DACKAR's outage workflow
+        # imports (not DACKAR's NLP stack, which the outage stages do not need).
+        run: |
+          python -m pip install --upgrade pip
+          pip install alns deap jsonschema matplotlib networkx numpy numpy-financial \
+            pandas plotly "pyomo==6.4.*" pyutilib pyvis scikit-learn six \
+            pydantic scipy pytest
+
+      - name: Check that DACKAR's contract is importable
+        # Same major version, as the adapter requires; the exact versions are
+        # printed, and test_contract_version_matches_dackar compares them.
+        env:
+          PYTHONPATH: ${{ github.workspace }}/src:${{ github.workspace }}/DACKAR/src
+        run: |
+          python -c "import dackar.outage.schedule_engine as e; from CPM.dackar_adapter import CONTRACT_VERSION as v; assert e.CONTRACT_VERSION.split('.')[0] == v.split('.')[0], (e.CONTRACT_VERSION, v); print('contract', e.CONTRACT_VERSION, 'adapter', v)"
+
+      - name: Adapter, end-to-end and case-study tests
+        working-directory: tests/unit_tests/CPM
+        env:
+          DACKAR_ROOT: ${{ github.workspace }}/DACKAR
+          PYTHONPATH: ${{ github.workspace }}/src:${{ github.workspace }}/DACKAR/src
+        run: |
+          python -m pytest -q -rs -p no:cacheprovider \
+            test_dackar_adapter.py test_case_study_headlines.py

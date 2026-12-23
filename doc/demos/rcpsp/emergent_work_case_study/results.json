@@ -1,0 +1,664 @@
+{
+  "n_samples": 1000,
+  "seed": 20261222,
+  "plan": "doc/demos/rcpsp/outage_demo/npp_outage.json",
+  "plan_of_record": {
+    "rule": "mehh_8000_b",
+    "finish_hours": 240.0,
+    "default_finish_hours": 319.0,
+    "rules_tried": 52,
+    "rules_at_best": [
+      "mehh_1000_b",
+      "mehh_8000_b",
+      "np"
+    ]
+  },
+  "cpm_baseline_hours": 238.0,
+  "rc_baseline_hours": 240.0,
+  "scenarios": [
+    {
+      "scenario": "RCP1_SEAL_LEAK",
+      "component_id": "2RCS-P-001A",
+      "inserted_after": "T11",
+      "crew": [
+        {
+          "skill_type": "MECHANIC",
+          "crew_count": 2
+        }
+      ],
+      "duration_distribution": {
+        "distribution_type": "empirical",
+        "p50_hours": 50.0,
+        "p80_hours": 51.0,
+        "p90_hours": 51.5,
+        "mean_hours": 48.3,
+        "std_hours": 3.98,
+        "confidence_tier": "data_supported",
+        "sample_size": 5,
+        "sampling_distribution": {
+          "type": "three_point",
+          "low": 40.5,
+          "mid": 50.0,
+          "high": 51.5,
+          "probabilities": [
+            0.3,
+            0.4,
+            0.3
+          ],
+          "source": "historical_analogs",
+          "n_observations": 5
+        },
+        "outliers_removed": 0
+      },
+      "recorded_duration_hours": 48.0,
+      "cpm": {
+        "method": "cpm_monte_carlo",
+        "baseline_hours": 238.0,
+        "p50_hours": 288.0,
+        "p80_hours": 289.5,
+        "p90_hours": 289.5,
+        "delay_p50_hours": 50.0,
+        "delay_p90_hours": 51.5,
+        "criticality_index": 1.0,
+        "criticality_label": "critical",
+        "criticality_basis": "cpm_float",
+        "decision": "ESCALATE",
+        "recommended_option": "escalate_to_management"
+      },
+      "rc": {
+        "method": "resource_constrained_monte_carlo",
+        "baseline_hours": 240.0,
+        "p50_hours": 290.0,
+        "p80_hours": 291.5,
+        "p90_hours": 291.5,
+        "delay_p50_hours": 50.0,
+        "delay_p90_hours": 51.5,
+        "criticality_index": 1.0,
+        "criticality_label": "critical",
+        "criticality_basis": "cpm_float",
+        "decision": "ESCALATE",
+        "recommended_option": "escalate_to_management"
+      }
+    },
+    {
+      "scenario": "SNUBBER_SCOPE",
+      "component_id": "2RCS-S-014A",
+      "inserted_after": "T28",
+      "crew": [
+        {
+          "skill_type": "MECHANIC",
+          "crew_count": 2
+        }
+      ],
+      "duration_distribution": {
+        "distribution_type": "empirical",
+        "p50_hours": 9.5,
+        "p80_hours": 9.5,
+        "p90_hours": 9.5,
+        "mean_hours": 9.33,
+        "std_hours": 0.24,
+        "confidence_tier": "sme_informed",
+        "sample_size": 3,
+        "sampling_distribution": {
+          "type": "three_point",
+          "low": 9.0,
+          "mid": 9.5,
+          "high": 9.5,
+          "probabilities": [
+            0.3,
+            0.4,
+            0.3
+          ],
+          "source": "historical_analogs",
+          "n_observations": 3
+        },
+        "outliers_removed": 0
+      },
+      "recorded_duration_hours": 11.0,
+      "cpm": {
+        "method": "cpm_monte_carlo",
+        "baseline_hours": 238.0,
+        "p50_hours": 238.0,
+        "p80_hours": 238.0,
+        "p90_hours": 238.0,
+        "delay_p50_hours": 0.0,
+        "delay_p90_hours": 0.0,
+        "criticality_index": 0.0,
+        "criticality_label": "non_critical",
+        "criticality_basis": "cpm_float",
+        "decision": "DEFER",
+        "recommended_option": "defer_to_post_outage"
+      },
+      "rc": {
+        "method": "resource_constrained_monte_carlo",
+        "baseline_hours": 240.0,
+        "p50_hours": 240.0,
+        "p80_hours": 240.0,
+        "p90_hours": 240.0,
+        "delay_p50_hours": 0.0,
+        "delay_p90_hours": 0.0,
+        "criticality_index": 0.0,
+        "criticality_label": "non_critical",
+        "criticality_basis": "cpm_float",
+        "decision": "DEFER",
+        "recommended_option": "defer_to_post_outage"
+      }
+    },
+    {
+      "scenario": "AFW_DRAIN_VALVE",
+      "component_id": "2AFW-V-033A",
+      "inserted_after": "T56",
+      "crew": [
+        {
+          "skill_type": "MECHANIC",
+          "crew_count": 1
+        }
+      ],
+      "duration_distribution": {
+        "distribution_type": "point_prior",
+        "p50_hours": 4.0,
+        "p80_hours": 5.2,
+        "p90_hours": 6.0,
+        "mean_hours": 4.0,
+        "std_hours": null,
+        "confidence_tier": "low_confidence",
+        "sample_size": 0,
+        "reference_only": true,
+        "estimate_basis": "planned_duration",
+        "sampling_distribution": {
+          "type": "lognormal",
+          "p50": 4.0,
+          "p80": 5.2,
+          "source": "stage_d_percentiles:planned_duration",
+          "n_observations": 0
+        },
+        "outliers_removed": 0
+      },
+      "recorded_duration_hours": 4.0,
+      "cpm": {
+        "method": "cpm_monte_carlo",
+        "baseline_hours": 238.0,
+        "p50_hours": 238.0,
+        "p80_hours": 238.0,
+        "p90_hours": 238.0,
+        "delay_p50_hours": 0.0,
+        "delay_p90_hours": 0.0,
+        "criticality_index": 0.0,
+        "criticality_label": "non_critical",
+        "criticality_basis": "cpm_float",
+        "decision": "MONITOR",
+        "recommended_option": "defer_to_post_outage"
+      },
+      "rc": {
+        "method": "resource_constrained_monte_carlo",
+        "baseline_hours": 240.0,
+        "p50_hours": 240.0,
+        "p80_hours": 319.0,
+        "p90_hours": 319.0,
+        "delay_p50_hours": 0.0,
+        "delay_p90_hours": 79.0,
+        "criticality_index": 0.0,
+        "criticality_label": "near_critical",
+        "criticality_basis": "resource_constrained",
+        "decision": "ESCALATE",
+        "recommended_option": "defer_to_post_outage"
+      }
+    }
+  ],
+  "recorded_jobs": [
+    {
+      "component_id": "2RCS-P-001A",
+      "inserted_after": "T11",
+      "recorded_duration_hours": 48.0,
+      "crew": [
+        {
+          "skill_type": "MECHANIC",
+          "crew_count": 2
+        }
+      ],
+      "cpm_delay_hours": 48.0,
+      "rc_delay_hours": 48.0,
+      "rc_on_critical_chain": true
+    },
+    {
+      "component_id": "2RCS-E-001A",
+      "inserted_after": "T21",
+      "recorded_duration_hours": 17.5,
+      "crew": [
+        {
+          "skill_type": "MECHANIC",
+          "crew_count": 2
+        }
+      ],
+      "cpm_delay_hours": 0.0,
+      "rc_delay_hours": 0.0,
+      "rc_on_critical_chain": false
+    },
+    {
+      "component_id": "2RCS-S-014A",
+      "inserted_after": "T28",
+      "recorded_duration_hours": 11.0,
+      "crew": [
+        {
+          "skill_type": "MECHANIC",
+          "crew_count": 2
+        }
+      ],
+      "cpm_delay_hours": 0.0,
+      "rc_delay_hours": 0.0,
+      "rc_on_critical_chain": false
+    },
+    {
+      "component_id": "2SIS-V-012A",
+      "inserted_after": "T15",
+      "recorded_duration_hours": 25.0,
+      "crew": [
+        {
+          "skill_type": "MECHANIC",
+          "crew_count": 2
+        }
+      ],
+      "cpm_delay_hours": 0.0,
+      "rc_delay_hours": 5.0,
+      "rc_on_critical_chain": false
+    },
+    {
+      "component_id": "2EGS-G-001A",
+      "inserted_after": "T42",
+      "recorded_duration_hours": 22.5,
+      "crew": [
+        {
+          "skill_type": "MECHANIC",
+          "crew_count": 2
+        }
+      ],
+      "cpm_delay_hours": 0.0,
+      "rc_delay_hours": 12.0,
+      "rc_on_critical_chain": false
+    },
+    {
+      "component_id": "2EPS-B-001B",
+      "inserted_after": "T65",
+      "recorded_duration_hours": 17.5,
+      "crew": [
+        {
+          "skill_type": "ELECTRICIAN",
+          "crew_count": 2
+        }
+      ],
+      "cpm_delay_hours": 0.0,
+      "rc_delay_hours": 0.0,
+      "rc_on_critical_chain": false
+    },
+    {
+      "component_id": "2AFW-V-033A",
+      "inserted_after": "T56",
+      "recorded_duration_hours": 4.0,
+      "crew": [
+        {
+          "skill_type": "MECHANIC",
+          "crew_count": 1
+        }
+      ],
+      "cpm_delay_hours": 0.0,
+      "rc_delay_hours": 0.0,
+      "rc_on_critical_chain": false
+    }
+  ],
+  "sweep": {
+    "job_hours": 12.0,
+    "crew": [
+      {
+        "skill_type": "MECHANIC",
+        "crew_count": 2
+      }
+    ],
+    "rows": [
+      {
+        "inserted_after": "T01",
+        "cpm_delay_hours": 0.0,
+        "rc_delay_hours": 10.0
+      },
+      {
+        "inserted_after": "T02",
+        "cpm_delay_hours": 12.0,
+        "rc_delay_hours": 12.0
+      },
+      {
+        "inserted_after": "T03",
+        "cpm_delay_hours": 12.0,
+        "rc_delay_hours": 12.0
+      },
+      {
+        "inserted_after": "T04",
+        "cpm_delay_hours": 12.0,
+        "rc_delay_hours": 79.0
+      },
+      {
+        "inserted_after": "T05",
+        "cpm_delay_hours": 12.0,
+        "rc_delay_hours": 12.0
+      },
+      {
+        "inserted_after": "T06",
+        "cpm_delay_hours": 12.0,
+        "rc_delay_hours": 12.0
+      },
+      {
+        "inserted_after": "T07",
+        "cpm_delay_hours": 12.0,
+        "rc_delay_hours": 12.0
+      },
+      {
+        "inserted_after": "T08",
+        "cpm_delay_hours": 12.0,
+        "rc_delay_hours": 12.0
+      },
+      {
+        "inserted_after": "T09",
+        "cpm_delay_hours": 6.0,
+        "rc_delay_hours": 6.0
+      },
+      {
+        "inserted_after": "T10",
+        "cpm_delay_hours": 12.0,
+        "rc_delay_hours": 12.0
+      },
+      {
+        "inserted_after": "T11",
+        "cpm_delay_hours": 12.0,
+        "rc_delay_hours": 12.0
+      },
+      {
+        "inserted_after": "T12",
+        "cpm_delay_hours": 0.0,
+        "rc_delay_hours": 0.0
+      },
+      {
+        "inserted_after": "T13",
+        "cpm_delay_hours": 0.0,
+        "rc_delay_hours": 0.0
+      },
+      {
+        "inserted_after": "T14",
+        "cpm_delay_hours": 0.0,
+        "rc_delay_hours": 0.0
+      },
+      {
+        "inserted_after": "T15",
+        "cpm_delay_hours": 0.0,
+        "rc_delay_hours": 0.0
+      },
+      {
+        "inserted_after": "T16",
+        "cpm_delay_hours": 0.0,
+        "rc_delay_hours": 0.0
+      },
+      {
+        "inserted_after": "T17",
+        "cpm_delay_hours": 0.0,
+        "rc_delay_hours": 0.0
+      },
+      {
+        "inserted_after": "T18",
+        "cpm_delay_hours": 0.0,
+        "rc_delay_hours": 0.0
+      },
+      {
+        "inserted_after": "T19",
+        "cpm_delay_hours": 0.0,
+        "rc_delay_hours": 0.0
+      },
+      {
+        "inserted_after": "T20",
+        "cpm_delay_hours": 0.0,
+        "rc_delay_hours": 0.0
+      },
+      {
+        "inserted_after": "T21",
+        "cpm_delay_hours": 0.0,
+        "rc_delay_hours": 0.0
+      },
+      {
+        "inserted_after": "T22",
+        "cpm_delay_hours": 0.0,
+        "rc_delay_hours": 0.0
+      },
+      {
+        "inserted_after": "T23",
+        "cpm_delay_hours": 0.0,
+        "rc_delay_hours": 0.0
+      },
+      {
+        "inserted_after": "T24",
+        "cpm_delay_hours": 0.0,
+        "rc_delay_hours": 12.0
+      },
+      {
+        "inserted_after": "T25",
+        "cpm_delay_hours": 0.0,
+        "rc_delay_hours": 0.0
+      },
+      {
+        "inserted_after": "T26",
+        "cpm_delay_hours": 0.0,
+        "rc_delay_hours": 0.0
+      },
+      {
+        "inserted_after": "T27",
+        "cpm_delay_hours": 0.0,
+        "rc_delay_hours": 0.0
+      },
+      {
+        "inserted_after": "T28",
+        "cpm_delay_hours": 0.0,
+        "rc_delay_hours": 0.0
+      },
+      {
+        "inserted_after": "T29",
+        "cpm_delay_hours": 0.0,
+        "rc_delay_hours": 0.0
+      },
+      {
+        "inserted_after": "T30",
+        "cpm_delay_hours": 0.0,
+        "rc_delay_hours": 0.0
+      },
+      {
+        "inserted_after": "T31",
+        "cpm_delay_hours": 0.0,
+        "rc_delay_hours": 0.0
+      },
+      {
+        "inserted_after": "T32",
+        "cpm_delay_hours": 0.0,
+        "rc_delay_hours": 0.0
+      },
+      {
+        "inserted_after": "T33",
+        "cpm_delay_hours": 0.0,
+        "rc_delay_hours": 0.0
+      },
+      {
+        "inserted_after": "T34",
+        "cpm_delay_hours": 0.0,
+        "rc_delay_hours": 0.0
+      },
+      {
+        "inserted_after": "T35",
+        "cpm_delay_hours": 0.0,
+        "rc_delay_hours": 0.0
+      },
+      {
+        "inserted_after": "T36",
+        "cpm_delay_hours": 0.0,
+        "rc_delay_hours": 0.0
+      },
+      {
+        "inserted_after": "T37",
+        "cpm_delay_hours": 0.0,
+        "rc_delay_hours": 0.0
+      },
+      {
+        "inserted_after": "T38",
+        "cpm_delay_hours": 0.0,
+        "rc_delay_hours": 0.0
+      },
+      {
+        "inserted_after": "T40",
+        "cpm_delay_hours": 0.0,
+        "rc_delay_hours": 10.0
+      },
+      {
+        "inserted_after": "T41",
+        "cpm_delay_hours": 0.0,
+        "rc_delay_hours": 79.0
+      },
+      {
+        "inserted_after": "T42",
+        "cpm_delay_hours": 0.0,
+        "rc_delay_hours": 10.0
+      },
+      {
+        "inserted_after": "T43",
+        "cpm_delay_hours": 0.0,
+        "rc_delay_hours": 79.0
+      },
+      {
+        "inserted_after": "T44",
+        "cpm_delay_hours": 0.0,
+        "rc_delay_hours": 0.0
+      },
+      {
+        "inserted_after": "T45",
+        "cpm_delay_hours": 0.0,
+        "rc_delay_hours": 0.0
+      },
+      {
+        "inserted_after": "T46",
+        "cpm_delay_hours": 0.0,
+        "rc_delay_hours": 0.0
+      },
+      {
+        "inserted_after": "T47",
+        "cpm_delay_hours": 0.0,
+        "rc_delay_hours": 0.0
+      },
+      {
+        "inserted_after": "T48",
+        "cpm_delay_hours": 0.0,
+        "rc_delay_hours": 0.0
+      },
+      {
+        "inserted_after": "T49",
+        "cpm_delay_hours": 0.0,
+        "rc_delay_hours": 0.0
+      },
+      {
+        "inserted_after": "T50",
+        "cpm_delay_hours": 0.0,
+        "rc_delay_hours": 0.0
+      },
+      {
+        "inserted_after": "T51",
+        "cpm_delay_hours": 0.0,
+        "rc_delay_hours": 8.0
+      },
+      {
+        "inserted_after": "T52",
+        "cpm_delay_hours": 0.0,
+        "rc_delay_hours": 79.0
+      },
+      {
+        "inserted_after": "T53",
+        "cpm_delay_hours": 0.0,
+        "rc_delay_hours": 12.0
+      },
+      {
+        "inserted_after": "T54",
+        "cpm_delay_hours": 0.0,
+        "rc_delay_hours": 0.0
+      },
+      {
+        "inserted_after": "T64",
+        "cpm_delay_hours": 0.0,
+        "rc_delay_hours": 0.0
+      },
+      {
+        "inserted_after": "T65",
+        "cpm_delay_hours": 0.0,
+        "rc_delay_hours": 0.0
+      },
+      {
+        "inserted_after": "T66",
+        "cpm_delay_hours": 0.0,
+        "rc_delay_hours": 0.0
+      },
+      {
+        "inserted_after": "T67",
+        "cpm_delay_hours": 0.0,
+        "rc_delay_hours": 0.0
+      },
+      {
+        "inserted_after": "T57",
+        "cpm_delay_hours": 0.0,
+        "rc_delay_hours": 0.0
+      },
+      {
+        "inserted_after": "T58",
+        "cpm_delay_hours": 0.0,
+        "rc_delay_hours": 0.0
+      },
+      {
+        "inserted_after": "T59",
+        "cpm_delay_hours": 0.0,
+        "rc_delay_hours": 0.0
+      },
+      {
+        "inserted_after": "T60",
+        "cpm_delay_hours": 0.0,
+        "rc_delay_hours": 0.0
+      },
+      {
+        "inserted_after": "T61",
+        "cpm_delay_hours": 0.0,
+        "rc_delay_hours": 0.0
+      },
+      {
+        "inserted_after": "T62",
+        "cpm_delay_hours": 0.0,
+        "rc_delay_hours": 10.0
+      },
+      {
+        "inserted_after": "T63",
+        "cpm_delay_hours": 0.0,
+        "rc_delay_hours": 0.0
+      },
+      {
+        "inserted_after": "T55",
+        "cpm_delay_hours": 0.0,
+        "rc_delay_hours": 79.0
+      },
+      {
+        "inserted_after": "T56",
+        "cpm_delay_hours": 0.0,
+        "rc_delay_hours": 79.0
+      }
+    ],
+    "n_points": 66,
+    "n_cpm_delay": 10,
+    "n_rc_delay": 22,
+    "n_rc_larger": 13,
+    "n_rc_only": 12,
+    "n_cpm_larger": 0,
+    "n_negative": 0,
+    "max_rc_delay_hours": 79.0
+  },
+  "summary": {
+    "n_jobs": 7,
+    "cpm_delaying": 1,
+    "rc_delaying": 3,
+    "cpm_total_delay_hours": 48.0,
+    "rc_total_delay_hours": 65.0
+  }
+}

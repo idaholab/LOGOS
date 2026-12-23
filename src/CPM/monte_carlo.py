@@ -1,0 +1,722 @@
+# Copyright 2020, Battelle Energy Alliance, LLC
+# ALL RIGHTS RESERVED
+"""
+Native Monte Carlo for resource-constrained outage schedules.
+
+Each sample draws a duration for every activity that has a distribution, runs
+the resource-constrained scheduler (:meth:`Pert.calculateScheduleWithResources`)
+and records the project finish and the resource-constrained critical chain.
+The result gives finish-date percentiles, the chance of finishing by a given
+time and a per-activity criticality index.  Unlike the RAVEN workflow
+(``BaseCPMmodel``), this runs in-process with no RAVEN install.
+
+Duration distributions
+----------------------
+Each activity's uncertainty is a *distribution description* that records its
+type, parameters and provenance (``source``, ``n_observations``), so the
+choice made for small samples stays visible downstream:
+
+- :class:`Empirical`: weighted past durations, used as they are (about 10 or
+  more similar past jobs);
+- :class:`ThreePoint`: optimistic / most likely / pessimistic values with fixed
+  probabilities, by default Swanson's rule 0.3 / 0.4 / 0.3 (small samples or a
+  planner's estimate);
+- :class:`LogNormal`: a parametric fit, kept for continuity with earlier
+  studies; build it from a median and a log-standard deviation or from P50
+  and P80.
+
+:func:`distribution_from_dict` reads the JSON form of each type, which is the
+interface for callers such as DACKAR.
+
+Priority policy
+---------------
+``priority_policy='baseline'`` (the default) fixes the activity priorities once,
+from the *planned* durations, and keeps them for every sample.  This models
+executing a plan whose task order was set before the durations were known,
+the usual non-anticipative policy for stochastic RCPSP.
+
+``priority_policy='per_sample'`` recomputes the priorities from each sample's
+durations, as ``BaseCPMmodel`` does.  It lets the dispatching rule "see"
+durations that would not be known yet, so it tends to be optimistic; it is
+also the only option for dynamic rules, whose ranking depends on the schedule
+state.
+
+Activities without a distribution keep their planned duration.
+
+Incomplete samples
+------------------
+A sample is incomplete when the scheduler cannot finish every activity: an
+activity missed all of its time windows (the scheduler drops it, and its
+successors can never start), a budget ran out (e.g. a crew's dose budget
+cannot cover the next task once earlier tasks ran long), or the run hit the
+scheduler's time limit.  :attr:`MonteCarloResult.blocked` names the activities
+that could not start, which usually points to the cause.  An incomplete sample has no finish, so it is recorded as an
+infinite finish rather than dropped: it counts as "not finished" in
+:meth:`MonteCarloResult.probability_of_finishing_by`, and a percentile is
+infinite when incomplete samples reach into its tail.  Leaving such samples
+out would make the forecast look better than it is.  The criticality index and
+the mean are computed over completed samples only.
+"""
+from __future__ import annotations
+
+import contextlib
+import logging
+import math
+import pickle
+import time
+import zlib
+from concurrent.futures import ProcessPoolExecutor
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from typing import Dict, Iterable, Mapping, Optional, Sequence, Tuple, Union
+
+import numpy as np
+
+from .priority_rules import get_rule
+
+logger = logging.getLogger(__name__)
+
+SWANSON_PROBABILITIES: Tuple[float, float, float] = (0.3, 0.4, 0.3)
+"""Swanson's rule: P10 / P50 / P90 weighted 0.3 / 0.4 / 0.3."""
+
+DEFAULT_PERCENTILES: Tuple[int, ...] = (50, 80, 90)
+"""Finish-date percentiles reported by default."""
+
+PRIORITY_POLICIES: Tuple[str, ...] = ('baseline', 'per_sample')
+"""Accepted values of ``priority_policy``."""
+
+_Z80 = 0.8416212335729143
+"""Standard normal quantile at 0.80."""
+
+_DUMMY_NAMES = frozenset(('START', 'END'))
+
+
+# ---------------------------------------------------------------------------
+# Distributions
+# ---------------------------------------------------------------------------
+
+def _check_provenance(source, n_observations):
+    if not isinstance(source, str):
+        raise ValueError(f"source must be a string, got {source!r}")
+    if n_observations is not None:
+        if isinstance(n_observations, bool) or not isinstance(n_observations, int) \
+                or n_observations < 0:
+            raise ValueError(f"n_observations must be a non-negative int, got {n_observations!r}")
+
+
+def _finite_nonneg(name, value):
+    value = float(value)
+    if not math.isfinite(value) or value < 0:
+        raise ValueError(f"{name} must be finite and non-negative, got {value!r}")
+    return value
+
+
+def _normalized_probabilities(name, probs, n):
+    p = np.asarray(probs, dtype=float)
+    if p.shape != (n,):
+        raise ValueError(f"{name} must have {n} entries, got {len(p)}")
+    if not np.all(np.isfinite(p)) or np.any(p < 0) or p.sum() <= 0:
+        raise ValueError(f"{name} must be finite, non-negative and not all zero")
+    return tuple(float(x) for x in p / p.sum())
+
+
+@dataclass(frozen=True)
+class Empirical:
+    """
+    Weighted empirical distribution of past durations (hours).
+
+    Parameters
+    ----------
+    values : sequence of float
+        Observed durations, each finite and non-negative.
+    weights : sequence of float, optional
+        Non-negative weights, e.g. analog similarity scores; normalized to sum
+        to one.  Equal weights when omitted.
+    source : str, optional
+        Where the values came from (e.g. ``'analogs:WO-123,WO-456'``).
+    n_observations : int, optional
+        Number of past jobs behind the values; defaults to ``len(values)``.
+    """
+    values: Tuple[float, ...]
+    weights: Optional[Tuple[float, ...]] = None
+    source: str = ''
+    n_observations: Optional[int] = None
+    type_name = 'empirical'
+
+    def __post_init__(self):
+        vals = tuple(_finite_nonneg('values', v) for v in self.values)
+        if not vals:
+            raise ValueError("Empirical needs at least one value")
+        object.__setattr__(self, 'values', vals)
+        if self.weights is not None:
+            object.__setattr__(self, 'weights',
+                               _normalized_probabilities('weights', self.weights, len(vals)))
+        if self.n_observations is None:
+            object.__setattr__(self, 'n_observations', len(vals))
+        _check_provenance(self.source, self.n_observations)
+
+    def sample(self, rng: np.random.Generator, size: int) -> np.ndarray:
+        """Draw ``size`` durations (hours)."""
+        return rng.choice(np.asarray(self.values), size=size, p=self.weights)
+
+    def mean(self) -> float:
+        """Expected duration (hours)."""
+        return float(np.average(self.values, weights=self.weights))
+
+    def to_dict(self) -> dict:
+        """JSON form, readable by :func:`distribution_from_dict`."""
+        d = {'type': self.type_name, 'values': list(self.values)}
+        if self.weights is not None:
+            d['weights'] = list(self.weights)
+        return _with_provenance(d, self)
+
+
+@dataclass(frozen=True)
+class ThreePoint:
+    """
+    Three-point categorical distribution (hours).
+
+    Parameters
+    ----------
+    low, mid, high : float
+        Optimistic, most likely and pessimistic durations,
+        ``0 <= low <= mid <= high``.  With analog data these are typically the
+        P10, P50 and P90 of the similar past jobs.
+    probabilities : tuple of float, optional
+        Probabilities of ``(low, mid, high)``, normalized to sum to one;
+        default :data:`SWANSON_PROBABILITIES`.
+    source, n_observations
+        Provenance, as for :class:`Empirical`.
+    """
+    low: float
+    mid: float
+    high: float
+    probabilities: Tuple[float, float, float] = SWANSON_PROBABILITIES
+    source: str = ''
+    n_observations: Optional[int] = None
+    type_name = 'three_point'
+
+    def __post_init__(self):
+        low = _finite_nonneg('low', self.low)
+        mid = _finite_nonneg('mid', self.mid)
+        high = _finite_nonneg('high', self.high)
+        if not low <= mid <= high:
+            raise ValueError(f"ThreePoint needs low <= mid <= high, got {low}, {mid}, {high}")
+        object.__setattr__(self, 'low', low)
+        object.__setattr__(self, 'mid', mid)
+        object.__setattr__(self, 'high', high)
+        object.__setattr__(self, 'probabilities',
+                           _normalized_probabilities('probabilities', self.probabilities, 3))
+        _check_provenance(self.source, self.n_observations)
+
+    def sample(self, rng: np.random.Generator, size: int) -> np.ndarray:
+        """Draw ``size`` durations (hours)."""
+        return rng.choice(np.array([self.low, self.mid, self.high]), size=size,
+                          p=self.probabilities)
+
+    def mean(self) -> float:
+        """Expected duration (hours)."""
+        return float(np.dot([self.low, self.mid, self.high], self.probabilities))
+
+    def to_dict(self) -> dict:
+        """JSON form, readable by :func:`distribution_from_dict`."""
+        d = {'type': self.type_name, 'low': self.low, 'mid': self.mid, 'high': self.high,
+             'probabilities': list(self.probabilities)}
+        return _with_provenance(d, self)
+
+
+@dataclass(frozen=True)
+class LogNormal:
+    """
+    Lognormal duration distribution (hours).
+
+    Parameters
+    ----------
+    median : float
+        Median duration, positive.
+    sigma : float
+        Standard deviation of ``log(duration)``, non-negative.
+    source, n_observations
+        Provenance, as for :class:`Empirical`.
+    """
+    median: float
+    sigma: float
+    source: str = ''
+    n_observations: Optional[int] = None
+    type_name = 'lognormal'
+
+    def __post_init__(self):
+        median = float(self.median)
+        sigma = float(self.sigma)
+        if not math.isfinite(median) or median <= 0:
+            raise ValueError(f"LogNormal median must be finite and positive, got {median!r}")
+        if not math.isfinite(sigma) or sigma < 0:
+            raise ValueError(f"LogNormal sigma must be finite and non-negative, got {sigma!r}")
+        object.__setattr__(self, 'median', median)
+        object.__setattr__(self, 'sigma', sigma)
+        _check_provenance(self.source, self.n_observations)
+
+    @classmethod
+    def from_percentiles(cls, p50: float, p80: float, source: str = '',
+                         n_observations: Optional[int] = None) -> 'LogNormal':
+        """Lognormal through a given P50 and P80 (``0 < p50 <= p80``)."""
+        p50, p80 = float(p50), float(p80)
+        if not (p50 > 0 and p80 >= p50 and math.isfinite(p80)):
+            raise ValueError(f"LogNormal.from_percentiles needs 0 < p50 <= p80, got {p50}, {p80}")
+        return cls(p50, math.log(p80 / p50) / _Z80, source=source, n_observations=n_observations)
+
+    def sample(self, rng: np.random.Generator, size: int) -> np.ndarray:
+        """Draw ``size`` durations (hours)."""
+        return self.median * np.exp(self.sigma * rng.standard_normal(size))
+
+    def mean(self) -> float:
+        """Expected duration (hours)."""
+        return self.median * math.exp(0.5 * self.sigma ** 2)
+
+    def to_dict(self) -> dict:
+        """JSON form, readable by :func:`distribution_from_dict`."""
+        return _with_provenance({'type': self.type_name, 'median': self.median,
+                                 'sigma': self.sigma}, self)
+
+
+Distribution = Union[Empirical, ThreePoint, LogNormal]
+
+
+def _with_provenance(d: dict, dist) -> dict:
+    if dist.source:
+        d['source'] = dist.source
+    if dist.n_observations is not None:
+        d['n_observations'] = dist.n_observations
+    return d
+
+
+def distribution_from_dict(d: Mapping) -> Distribution:
+    """
+    Build a distribution from its JSON form.
+
+    Accepted forms (``source`` and ``n_observations`` are optional in all)::
+
+        {"type": "empirical",   "values": [...], "weights": [...]}
+        {"type": "three_point", "low": 8, "mid": 12, "high": 20,
+                                "probabilities": [0.3, 0.4, 0.3]}
+        {"type": "lognormal",   "median": 12, "sigma": 0.3}
+        {"type": "lognormal",   "p50": 12, "p80": 15}
+
+    Parameters
+    ----------
+    d : mapping
+        The JSON object.
+
+    Returns
+    -------
+    Empirical, ThreePoint or LogNormal
+
+    Raises
+    ------
+    ValueError
+        If the type is unknown, keys are missing or unexpected, or values are
+        invalid.
+    """
+    if not isinstance(d, Mapping):
+        raise ValueError(f"distribution must be a mapping, got {type(d).__name__}")
+    kind = d.get('type')
+    prov = {k: d[k] for k in ('source', 'n_observations') if k in d}
+    allowed = {
+        'empirical': {'values', 'weights'},
+        'three_point': {'low', 'mid', 'high', 'probabilities'},
+        'lognormal': {'median', 'sigma', 'p50', 'p80'},
+    }
+    if kind not in allowed:
+        raise ValueError(f"unknown distribution type {kind!r}; expected one of {sorted(allowed)}")
+    extra = set(d) - allowed[kind] - {'type', 'source', 'n_observations'}
+    if extra:
+        raise ValueError(f"unexpected keys for {kind!r} distribution: {sorted(extra)}")
+    try:
+        if kind == 'empirical':
+            w = d.get('weights')
+            return Empirical(tuple(d['values']), None if w is None else tuple(w), **prov)
+        if kind == 'three_point':
+            return ThreePoint(d['low'], d['mid'], d['high'],
+                              tuple(d.get('probabilities', SWANSON_PROBABILITIES)), **prov)
+        if 'median' in d or 'sigma' in d:
+            if 'p50' in d or 'p80' in d:
+                raise ValueError("give either median/sigma or p50/p80 for a lognormal, not both")
+            return LogNormal(d['median'], d['sigma'], **prov)
+        return LogNormal.from_percentiles(d['p50'], d['p80'], **prov)
+    except KeyError as exc:
+        raise ValueError(f"{kind!r} distribution is missing key {exc.args[0]!r}") from None
+
+
+def _as_distribution(task_id: str, dist) -> Distribution:
+    if isinstance(dist, (Empirical, ThreePoint, LogNormal)):
+        return dist
+    if isinstance(dist, Mapping):
+        try:
+            return distribution_from_dict(dist)
+        except ValueError as exc:
+            raise ValueError(f"activity {task_id!r}: {exc}") from None
+    raise ValueError(f"activity {task_id!r}: unsupported distribution {type(dist).__name__}")
+
+
+# ---------------------------------------------------------------------------
+# Result
+# ---------------------------------------------------------------------------
+
+@dataclass
+class MonteCarloResult:
+    """
+    Outcome of :func:`run_monte_carlo`.
+
+    Durations are hours from the outage start (``start_time``).
+
+    Attributes
+    ----------
+    finish_hours : numpy.ndarray
+        Project finish of every sample, ``inf`` for an incomplete one.
+    planned_duration : float
+        Resource-constrained finish with the planned durations and the same
+        priority policy, i.e. the single-date plan.
+    planned_cpm_duration : float
+        Unconstrained critical-path length with the planned durations.
+    criticality : dict
+        ``{task_id: fraction of completed samples in which the activity is on
+        the resource-constrained critical chain}``, for every activity except
+        START/END.
+    n_incomplete : int
+        Samples in which the scheduler did not complete every activity.
+    window_missed : dict
+        ``{task_id: number of samples in which it missed all its time
+        windows}``; such samples are among the incomplete ones.
+    blocked : dict
+        ``{task_id: number of incomplete samples in which the activity was
+        ready (all predecessors done) but never started}``.
+    seed : int
+        Seed that reproduces the run (generated when none was given).
+    distributions : dict
+        ``{task_id: distribution JSON}`` actually used.
+    """
+    n_samples: int
+    seed: int
+    sgs: str
+    priority_rule: str
+    priority_policy: str
+    start_time: datetime
+    planned_duration: float
+    planned_cpm_duration: float
+    finish_hours: np.ndarray
+    criticality: Dict[str, float]
+    n_incomplete: int
+    distributions: Dict[str, dict]
+    elapsed_seconds: float = 0.0
+    window_missed: Dict[str, int] = field(default_factory=dict)
+    blocked: Dict[str, int] = field(default_factory=dict)
+
+    @property
+    def n_completed(self) -> int:
+        """Number of samples that completed every activity."""
+        return int(np.isfinite(self.finish_hours).sum())
+
+    def percentile(self, p: float) -> float:
+        """
+        Finish (hours) by which a fraction ``p``/100 of samples are done.
+
+        Uses the inverted empirical CDF, so the value is always one of the
+        sampled finishes; ``inf`` when incomplete samples reach the
+        percentile.
+        """
+        if not 0 <= p <= 100:
+            raise ValueError(f"percentile must be in [0, 100], got {p}")
+        ordered = np.sort(self.finish_hours)
+        idx = min(max(math.ceil(p / 100.0 * len(ordered)) - 1, 0), len(ordered) - 1)
+        return float(ordered[idx])
+
+    def percentiles(self, ps: Iterable[float] = DEFAULT_PERCENTILES) -> Dict[float, float]:
+        """``{p: finish hours}`` for each requested percentile."""
+        return {p: self.percentile(p) for p in ps}
+
+    def probability_of_finishing_by(self, hours: float) -> float:
+        """Fraction of all samples that finish at or before ``hours``."""
+        return float(np.mean(self.finish_hours <= hours + 1e-9))
+
+    def finish_datetime(self, hours: float) -> datetime:
+        """Calendar time of a finish expressed in hours from the start."""
+        return self.start_time + timedelta(hours=float(hours))
+
+    def most_critical(self, n: int = 10) -> Sequence[Tuple[str, float]]:
+        """The ``n`` activities with the highest criticality index."""
+        return sorted(self.criticality.items(), key=lambda kv: (-kv[1], kv[0]))[:n]
+
+    def to_dict(self, ps: Iterable[float] = DEFAULT_PERCENTILES) -> dict:
+        """JSON-ready summary (no per-sample arrays)."""
+        out = {
+            'n_samples': self.n_samples,
+            'n_completed': self.n_completed,
+            'n_incomplete': self.n_incomplete,
+            'window_missed': dict(self.window_missed),
+            'blocked': dict(self.blocked),
+            'seed': self.seed,
+            'sgs': self.sgs,
+            'priority_rule': self.priority_rule,
+            'priority_policy': self.priority_policy,
+            'start_time': self.start_time.isoformat(),
+            'planned_duration_hours': self.planned_duration,
+            'planned_cpm_duration_hours': self.planned_cpm_duration,
+            'criticality': dict(self.criticality),
+            'distributions': dict(self.distributions),
+            'elapsed_seconds': self.elapsed_seconds,
+        }
+        out['probability_of_meeting_plan'] = \
+            self.probability_of_finishing_by(self.planned_duration)
+        done = self.finish_hours[np.isfinite(self.finish_hours)]
+        out['mean_hours_completed'] = float(np.mean(done)) if len(done) else None
+        out['std_hours_completed'] = float(np.std(done)) if len(done) else None
+        out['percentiles'] = [
+            {'p': p,
+             'hours': h if math.isfinite(h) else None,
+             'finish': self.finish_datetime(h).isoformat() if math.isfinite(h) else None}
+            for p, h in self.percentiles(ps).items()]
+        return out
+
+
+# ---------------------------------------------------------------------------
+# Runner
+# ---------------------------------------------------------------------------
+
+def _task_stream(seed: int, task_id: str) -> np.random.Generator:
+    # One stream per activity, keyed by its id: adding or removing another
+    # activity's distribution leaves this activity's draws unchanged (common
+    # random numbers when comparing scenarios).
+    return np.random.default_rng([seed, zlib.crc32(task_id.encode('utf-8'))])
+
+
+def _baseline_priorities(pert, priority_rule: str) -> Dict[str, float]:
+    """Fixed ``{task_id: priority}`` (higher first) from the planned durations."""
+    if pert.priorities:
+        return dict(pert.priorities)
+    if not priority_rule:
+        # The scheduler's default slack-based ordering, frozen.
+        pert._compute_priority_cache('TF_based')
+        frozen = {a.returnName(): float(v) for a, v in pert._priority_cache.items()}
+        pert._priority_cache = {}
+        return frozen
+    spec = get_rule(priority_rule)
+    components = spec.components or (spec.key,)
+    if any(get_rule(c).kind != 'static' for c in components):
+        raise ValueError(
+            f"priority rule {priority_rule!r} is not static, so it cannot be fixed "
+            "from the planned durations; use priority_policy='per_sample'")
+    ranked = pert.priority_calculation(list(pert.forwardDict), priority_rule)
+    return {a.returnName(): float(w) for a, _, w in ranked}
+
+
+def _activity_map(pert) -> Dict[str, object]:
+    for act in pert.forwardDict:
+        pert.task_to_activity.setdefault(act.name, act)
+    return {act.name: act for act in pert.forwardDict}
+
+
+@contextlib.contextmanager
+def _quiet(logger_name: str, level: int = logging.ERROR):
+    # The scheduler logs two INFO lines (and warnings already summarized in
+    # the result) per run; silence them for the duration of the samples.
+    lg = logging.getLogger(logger_name)
+    old = lg.level
+    lg.setLevel(max(level, old))
+    try:
+        yield
+    finally:
+        lg.setLevel(old)
+
+
+def _run_samples(pert, ids, draws, columns, sgs, run_rule) -> dict:
+    """Run the samples in ``columns`` of ``draws`` on ``pert``; return tallies."""
+    finishes = np.full(len(columns), np.inf)
+    on_chain: Dict[str, int] = {}
+    window_missed: Dict[str, int] = {}
+    blocked: Dict[str, int] = {}
+    n_incomplete = 0
+    with _quiet(type(pert).__module__):
+        for j, k in enumerate(columns):
+            pert.set_durations({tid: float(draws[row, k]) for row, tid in enumerate(ids)},
+                               extended_metrics=False)
+            res = pert.calculateScheduleWithResources(sgs, priority_rule=run_rule)
+            for tid in {v.get('activity') for v in res.get('window_violations') or []}:
+                if tid is not None:
+                    window_missed[tid] = window_missed.get(tid, 0) + 1
+            if res['n_completed'] < res['n_activities']:
+                n_incomplete += 1
+                for act in pert._ready:
+                    blocked[act.name] = blocked.get(act.name, 0) + 1
+                continue
+            finishes[j] = float(res['scheduled_duration'])
+            for act in pert.constrained_chain_set:
+                on_chain[act.name] = on_chain.get(act.name, 0) + 1
+    return {'columns': list(columns), 'finishes': finishes, 'on_chain': on_chain,
+            'window_missed': window_missed, 'blocked': blocked,
+            'n_incomplete': n_incomplete}
+
+
+def _worker(pert_bytes, ids, draws, columns, sgs, run_rule) -> dict:
+    # Runs in a child process on its own copy of the plan.
+    return _run_samples(pickle.loads(pert_bytes), ids, draws, columns, sgs, run_rule)
+
+
+def _merge_counts(into: Dict[str, int], part: Mapping[str, int]) -> None:
+    for key, count in part.items():
+        into[key] = into.get(key, 0) + count
+
+
+def run_monte_carlo(pert, distributions: Mapping[str, Union[Distribution, Mapping]],
+                    n_samples: int = 1000, seed: Optional[int] = None, *,
+                    sgs: str = 'max_use_res_ranked', priority_rule: str = '',
+                    priority_policy: str = 'baseline',
+                    n_workers: int = 1) -> MonteCarloResult:
+    """
+    Monte Carlo of the resource-constrained schedule.
+
+    Parameters
+    ----------
+    pert : Pert
+        Plan with resource pools and ``startTime`` set.  Its durations and
+        priorities are restored on return; its schedule state (start/end
+        times) is that of the last sample, so rerun the scheduler to get the
+        planned schedule back.
+    distributions : mapping
+        ``{task_id: distribution}``, each an :class:`Empirical`,
+        :class:`ThreePoint` or :class:`LogNormal`, or its JSON form (see
+        :func:`distribution_from_dict`).  Other activities keep their planned
+        duration.
+    n_samples : int, optional
+        Number of samples (default 1000).
+    seed : int, optional
+        Seed for reproducible runs; generated (and reported in the result)
+        when omitted.
+    sgs : str, optional
+        Schedule generation scheme passed to the scheduler.
+    priority_rule : str, optional
+        Named priority rule; empty uses the scheduler's default slack-based
+        ordering.  Ignored when ``pert.priorities`` is set, which then fixes
+        the order.
+    priority_policy : {'baseline', 'per_sample'}, optional
+        ``'baseline'`` (default) fixes priorities from the planned durations;
+        ``'per_sample'`` recomputes them from each sample's durations (see
+        the module docstring).
+    n_workers : int, optional
+        Processes to spread the samples over (default 1: run in this
+        process).  Each worker gets its own copy of the plan; the draws are
+        fixed per sample before the split, so the result does not depend on
+        ``n_workers``.
+
+    Returns
+    -------
+    MonteCarloResult
+
+    Raises
+    ------
+    ValueError
+        If arguments or distributions are invalid, or the rule cannot be fixed
+        under the baseline policy.
+    KeyError
+        If a distribution names an activity that is not in the plan.
+    """
+    if isinstance(n_samples, bool) or not isinstance(n_samples, int) or n_samples < 1:
+        raise ValueError(f"n_samples must be a positive int, got {n_samples!r}")
+    if isinstance(n_workers, bool) or not isinstance(n_workers, int) or n_workers < 1:
+        raise ValueError(f"n_workers must be a positive int, got {n_workers!r}")
+    if priority_policy not in PRIORITY_POLICIES:
+        raise ValueError(f"priority_policy must be one of {PRIORITY_POLICIES}, got {priority_policy!r}")
+    if not pert.startTime:
+        raise ValueError("pert.startTime must be set before running the Monte Carlo")
+    if not distributions:
+        raise ValueError("distributions is empty: give at least one activity a distribution")
+
+    acts = _activity_map(pert)
+    missing = sorted(set(distributions) - set(acts))
+    if missing:
+        raise KeyError(f"distributions name activities not in the plan: {missing}")
+    dists = {tid: _as_distribution(tid, distributions[tid]) for tid in sorted(distributions)}
+    if priority_rule:
+        try:
+            get_rule(priority_rule)  # fail fast on an unknown rule
+        except IOError as exc:
+            raise ValueError(str(exc)) from None
+
+    if seed is None:
+        seed = int(np.random.SeedSequence().entropy % (2 ** 63))
+    elif isinstance(seed, bool) or not isinstance(seed, (int, np.integer)) or seed < 0:
+        raise ValueError(f"seed must be a non-negative int, got {seed!r}")
+    seed = int(seed)
+
+    ids = list(dists)
+    draws = np.empty((len(ids), n_samples))
+    for row, tid in enumerate(ids):
+        draws[row] = np.maximum(dists[tid].sample(_task_stream(seed, tid), n_samples), 0.0)
+
+    planned = {tid: float(acts[tid].duration) for tid in ids}
+    original_priorities = None if pert.priorities is None else dict(pert.priorities)
+    names = sorted(n for n in acts if n.upper() not in _DUMMY_NAMES)
+    finishes = np.full(n_samples, np.inf)
+    on_chain: Dict[str, int] = {}
+    window_missed: Dict[str, int] = {}
+    blocked: Dict[str, int] = {}
+    n_incomplete = 0
+    t0 = time.perf_counter()
+
+    try:
+        pert.generateInfo()
+        if priority_policy == 'baseline':
+            pert.priorities = _baseline_priorities(pert, priority_rule)
+            run_rule = ''
+        else:
+            run_rule = priority_rule
+        base = pert.calculateScheduleWithResources(sgs, priority_rule=run_rule)
+        planned_duration = float(base['scheduled_duration'])
+        planned_cpm = float(base['cpm_duration'])
+
+        n_workers = min(n_workers, n_samples)
+        if n_workers == 1:
+            parts = [_run_samples(pert, ids, draws, range(n_samples), sgs, run_rule)]
+        else:
+            # The plan is pickled after the baseline priorities are set, so
+            # every worker schedules with the same fixed order.
+            pert_bytes = pickle.dumps(pert)
+            chunks = np.array_split(np.arange(n_samples), n_workers)
+            with ProcessPoolExecutor(max_workers=n_workers) as pool:
+                parts = list(pool.map(_worker, [pert_bytes] * n_workers, [ids] * n_workers,
+                                      [draws] * n_workers, [c.tolist() for c in chunks],
+                                      [sgs] * n_workers, [run_rule] * n_workers))
+        for part in parts:
+            finishes[part['columns']] = part['finishes']
+            n_incomplete += part['n_incomplete']
+            _merge_counts(on_chain, part['on_chain'])
+            _merge_counts(window_missed, part['window_missed'])
+            _merge_counts(blocked, part['blocked'])
+    finally:
+        pert.set_durations(planned)
+        pert.priorities = original_priorities
+
+    elapsed = time.perf_counter() - t0
+    n_done = n_samples - n_incomplete
+    if n_incomplete:
+        logger.warning("Monte Carlo: %d of %d samples did not complete every activity "
+                       "(recorded as not finished)", n_incomplete, n_samples)
+    logger.info("Monte Carlo: %d samples (%d activities sampled) in %.1f s",
+                n_samples, len(ids), elapsed)
+
+    return MonteCarloResult(
+        n_samples=n_samples,
+        seed=seed,
+        sgs=sgs,
+        priority_rule=priority_rule,
+        priority_policy=priority_policy,
+        start_time=pert.startTime,
+        planned_duration=planned_duration,
+        planned_cpm_duration=planned_cpm,
+        finish_hours=finishes,
+        criticality={n: (on_chain.get(n, 0) / n_done if n_done else 0.0) for n in names},
+        n_incomplete=n_incomplete,
+        distributions={tid: d.to_dict() for tid, d in dists.items()},
+        elapsed_seconds=elapsed,
+        window_missed=window_missed,
+        blocked=blocked,
+    )
