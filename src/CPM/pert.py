@@ -16,6 +16,7 @@ import random
 import math
 import numpy as np
 import logging
+from bisect import bisect_left
 from collections import defaultdict
 from datetime import datetime, timedelta
 from typing import Dict, List, Optional, Tuple
@@ -163,6 +164,10 @@ class Pert:
         # Activities
         self.startActivity = None
         self.endActivity = None
+
+        # True when generateInfo(extended_metrics=False) skipped the extended
+        # priority metrics; priority_calculation() recomputes them before use.
+        self._extended_metrics_stale = False
 
         # If outage_data provided, build graph from tasks
         if outage_data and not graph:
@@ -577,7 +582,7 @@ class Pert:
                 }
 
 
-    def set_durations(self, new_durations: Dict[str, float]):
+    def set_durations(self, new_durations: Dict[str, float], extended_metrics: bool = True):
         """
         Update activity durations and recompute all CPM values (ES, EF, LS, LF,
         slack).
@@ -594,6 +599,11 @@ class Pert:
         ----------
         new_durations : dict
             Mapping of ``{task_id: duration_in_hours}``.
+        extended_metrics : bool, optional
+            Passed to :meth:`generateInfo` (default True).  False defers the
+            extended priority metrics until a named rule needs them, which
+            makes repeated calls (e.g. Monte Carlo samples) much cheaper on
+            large networks.
 
         Raises
         ------
@@ -625,7 +635,7 @@ class Pert:
         self._sync_infodict_durations()
 
         # Step 3: recompute ES, EF, LS, LF, slack for the whole network
-        self.generateInfo()
+        self.generateInfo(extended_metrics=extended_metrics)
 
         logger.debug(
             "set_durations: updated %d activities and recomputed CPM. "
@@ -687,7 +697,7 @@ class Pert:
         )
 
 
-    def generateInfo(self):
+    def generateInfo(self, extended_metrics: bool = True):
         """
         Calculate es, ef, ls, lf, and slack for all activities using
         topological order.
@@ -697,6 +707,16 @@ class Pert:
         - sources (in-degree 0) are seeded with ``es=0`` in the forward pass;
         - project duration is the maximum ``ef`` across all sink nodes;
         - the backward pass propagates ``lf=project_duration`` from every sink.
+
+        Parameters
+        ----------
+        extended_metrics : bool, optional
+            Compute the extended priority metrics
+            (:meth:`calculate_extended_priority_metrics`), default True.  They
+            are only read by named priority rules and cost O(V²/64), which
+            dominates repeated calls on large networks.  With False they are
+            marked stale and :meth:`priority_calculation` recomputes them on
+            first use, so a named rule never reads out-of-date values.
         """
         # Topology may have changed (edges only, same activity set), so drop
         # the precedence-closure cache; _ensure_reachability rebuilds it lazily.
@@ -809,7 +829,11 @@ class Pert:
         self.calculate_greatest_resource_demand()
         self.calculate_resource_requirement()
         self.calculate_gp_rules()
-        self.calculate_extended_priority_metrics(topo=topo)
+        if extended_metrics:
+            self.calculate_extended_priority_metrics(topo=topo)
+            self._extended_metrics_stale = False
+        else:
+            self._extended_metrics_stale = True
 
         # 10) WBS aggregate float roll-up
         self._compute_wbs_slack()
@@ -2602,6 +2626,7 @@ class Pert:
         self.calculate_resource_requirement()
         self.calculate_gp_rules()
         self.calculate_extended_priority_metrics(topo=topo)
+        self._extended_metrics_stale = False
 
         # ── 9) WBS aggregate float roll-up ───────────────────────────────
         self._compute_wbs_slack()
@@ -3117,6 +3142,8 @@ class Pert:
         clone._max_time_factor      = self._max_time_factor
         clone._list_priority_names  = self._list_priority_names
         clone.priorities = copy.copy(self.priorities) if self.priorities else None
+        # infoDict was copied as-is, so carry its extended-metrics staleness too
+        clone._extended_metrics_stale = getattr(self, '_extended_metrics_stale', False)
 
         # Lag dict: re-map keys to point to copied Activity instances.
         # The topology deep-copy preserved Activity identity within the clone,
@@ -4155,11 +4182,6 @@ class Pert:
                     boundaries.add(t)
         grid = sorted(boundaries)
 
-        res_rem      = defaultdict(dict)
-        eq_rem       = defaultdict(dict)
-        loc_tasks_rem   = defaultdict(dict)
-        loc_workers_rem = defaultdict(dict)
-
         # ── 2. Seed base pool availability across each grid CELL ──────────────
         # Each grid point ``h`` represents the half-open interval
         # ``[h, next_grid_point)`` over which *consumption* is constant
@@ -4167,45 +4189,91 @@ class Pert:
         # above).  Base availability, however, can step at the pool's own
         # breakpoints *between* grid points, and those breakpoints are
         # deliberately not in the grid.  Seeding each cell with the MINIMUM
-        # availability across ``[h, next)`` — via the ``*_in_range`` primitives —
+        # availability across ``[h, next)`` — via the ``*_in_range`` rule —
         # rather than the point value at ``h`` makes the point-checks in
         # :meth:`_fits_with_tentative` / :meth:`_apply_tentative` correctly
         # represent the whole cell, so an availability drop that lands inside an
         # already-running activity can no longer be admitted (finding C2).  For
         # time-invariant pools the min over the cell equals the point value, so
         # this is a no-op on the common path.
-        for i, h in enumerate(grid):
-            nxt = grid[i + 1] if i + 1 < len(grid) else h
-            has_cell = nxt > h
-
-            for skill in self.crew_pool.get_all_skills():
-                res_rem[skill][h] = (
-                    self.crew_pool.get_availability_in_range(skill, h, nxt)
-                    if has_cell else self.crew_pool.get_availability(skill, h)
-                )
-
-            for eq_id in self.equipment_pool.get_all_equipment_ids():
-                eq_rem[eq_id][h] = (
-                    self.equipment_pool.get_availability_in_range(eq_id, h, nxt)
-                    if has_cell else self.equipment_pool.get_availability(eq_id, h)
-                )
-
-            for loc_id in self.location_pool.get_all_location_ids():
-                cap = (
-                    self.location_pool.get_capacity_in_range(loc_id, h, nxt)
-                    if has_cell else self.location_pool.get_capacity(loc_id, h)
-                )
-                loc_tasks_rem[loc_id][h]   = cap['max_tasks']
-                loc_workers_rem[loc_id][h] = cap.get('max_workers')  # None = unlimited
+        #
+        # The first cell is where the candidates start: it is 0 when it starts
+        # in a gap between availability periods, because work cannot start
+        # before the crew, equipment or location is there, even if the cell
+        # reaches into the next period (``*_in_cell``; joins of at most
+        # ``outage_data.GAP_TOLERANCE``, such as 23:59:59 → 00:00:00, are not
+        # gaps).  Availability boundaries are scheduling events, so the work is
+        # reconsidered when the next period begins.  Later cells are work
+        # already running, which may continue into a gap: they keep the range
+        # minimum, and a cell wholly inside a gap between two periods, or after
+        # the last period, does not limit it (``outage_data.NO_LIMIT_IN_GAP``).  Otherwise whether work
+        # may cross a gap would depend on whether unrelated activities happen
+        # to end inside it, splitting the gap into cells.
+        #
+        # The pools' ``*_on_grid`` methods apply that rule to the whole grid in
+        # one pass (values are identical to the per-cell calls); the per-cell
+        # loop remains for pool objects that do not provide them (those without
+        # ``*_in_cell`` fall back to the plain range minimum).
+        crew, equip, locs = self.crew_pool, self.equipment_pool, self.location_pool
+        res_vals: Dict[str, list] = {}
+        eq_vals: Dict[str, list] = {}
+        loc_task_vals: Dict[str, list] = {}
+        loc_worker_vals: Dict[str, list] = {}
+        if (hasattr(crew, 'availability_on_grid') and hasattr(equip, 'availability_on_grid')
+                and hasattr(locs, 'capacity_on_grid')):
+            for skill in crew.get_all_skills():
+                res_vals[skill] = crew.availability_on_grid(skill, grid)
+            for eq_id in equip.get_all_equipment_ids():
+                eq_vals[eq_id] = equip.availability_on_grid(eq_id, grid)
+            for loc_id in locs.get_all_location_ids():
+                loc_task_vals[loc_id], loc_worker_vals[loc_id] = locs.capacity_on_grid(loc_id, grid)
+        else:
+            for skill in crew.get_all_skills():
+                res_vals[skill] = []
+            for eq_id in equip.get_all_equipment_ids():
+                eq_vals[eq_id] = []
+            for loc_id in locs.get_all_location_ids():
+                loc_task_vals[loc_id], loc_worker_vals[loc_id] = [], []
+            def cell_fn(pool, cell_name, range_name, starts_here):
+                # Pools without ``*_in_cell`` fall back to the plain range minimum.
+                cell = getattr(pool, cell_name, None)
+                if cell is None:
+                    return getattr(pool, range_name)
+                return lambda key, a, b: cell(key, a, b, starts_here=starts_here)
+            for i, h in enumerate(grid):
+                nxt = grid[i + 1] if i + 1 < len(grid) else h
+                has_cell = nxt > h
+                starts_here = i == 0           # the start rule applies at the start only
+                crew_fn = cell_fn(crew, 'get_availability_in_cell',
+                                  'get_availability_in_range', starts_here)
+                equip_fn = cell_fn(equip, 'get_availability_in_cell',
+                                   'get_availability_in_range', starts_here)
+                locs_fn = cell_fn(locs, 'get_capacity_in_cell',
+                                  'get_capacity_in_range', starts_here)
+                for skill in res_vals:
+                    res_vals[skill].append(
+                        crew_fn(skill, h, nxt)
+                        if has_cell else crew.get_availability(skill, h))
+                for eq_id in eq_vals:
+                    eq_vals[eq_id].append(
+                        equip_fn(eq_id, h, nxt)
+                        if has_cell else equip.get_availability(eq_id, h))
+                for loc_id in loc_task_vals:
+                    cap = (locs_fn(loc_id, h, nxt)
+                           if has_cell else locs.get_capacity(loc_id, h))
+                    loc_task_vals[loc_id].append(cap['max_tasks'])
+                    loc_worker_vals[loc_id].append(cap.get('max_workers'))  # None = unlimited
 
         # ── 3. Subtract each ongoing activity's consumption at grid points ────
-        # Single pass over self.ongoing (O(K × |grid|)) instead of calling
-        # _get_consumed_resources / _get_consumed_equipment per grid point
-        # (O(|grid| × K)).  Net work is the same but avoids Python-function
-        # call overhead and the repeated inner loop over self.ongoing.
+        # An activity running over [s, e) consumes at the grid points h with
+        # s <= h < e, which are the indices [bisect_left(grid, s),
+        # bisect_left(grid, e)) of the sorted grid.
         for act in self.ongoing:
             s, e = act.returnAbsTimes()
             if s is None or e is None:
+                continue
+            lo, hi = bisect_left(grid, s), bisect_left(grid, e)
+            if lo >= hi:
                 continue
 
             # Resource consumption — use the substitution-resolved breakdown
@@ -4216,37 +4284,46 @@ class Pert:
                 for req in act.getRequiredResources()
             }
             for skill, workers in res_consumption.items():
-                if workers > 0 and skill in res_rem:
-                    for h in grid:
-                        if s <= h < e:
-                            res_rem[skill][h] = max(0, res_rem[skill][h] - workers)
+                if workers > 0 and skill in res_vals:
+                    vals = res_vals[skill]
+                    for i in range(lo, hi):
+                        vals[i] = max(0, vals[i] - workers)
 
             # Equipment consumption
             for eq_req in act.getRequiredEquipment():
                 eq_id, qty = eq_req['equipment_id'], eq_req['quantity_needed']
-                if eq_id in eq_rem:
-                    for h in grid:
-                        if s <= h < e:
-                            eq_rem[eq_id][h] = max(0, eq_rem[eq_id][h] - qty)
+                if eq_id in eq_vals:
+                    vals = eq_vals[eq_id]
+                    for i in range(lo, hi):
+                        vals[i] = max(0, vals[i] - qty)
 
             # Location / zone consumption.
             # An activity occupying multiple zones consumes a slot in each zone
             # simultaneously (permit zone + physical room, for example).
+            zones = [z for z in act.getZoneIds() if z in loc_task_vals]
+            if not zones:
+                continue
             workers_at_loc = sum(
                 req['crew_count'] for req in act.getRequiredResources()
             )
-            for zone_id in act.getZoneIds():
-                if zone_id not in loc_tasks_rem:
-                    continue
-                for h in grid:
-                    if s <= h < e:
-                        loc_tasks_rem[zone_id][h] = max(
-                            0, loc_tasks_rem[zone_id][h] - 1
-                        )
-                        if loc_workers_rem[zone_id][h] is not None:
-                            loc_workers_rem[zone_id][h] = max(
-                                0, loc_workers_rem[zone_id][h] - workers_at_loc
-                            )
+            for zone_id in zones:
+                tasks_v, workers_v = loc_task_vals[zone_id], loc_worker_vals[zone_id]
+                for i in range(lo, hi):
+                    tasks_v[i] = max(0, tasks_v[i] - 1)
+                    if workers_v[i] is not None:
+                        workers_v[i] = max(0, workers_v[i] - workers_at_loc)
+
+        res_rem      = defaultdict(dict)
+        eq_rem       = defaultdict(dict)
+        loc_tasks_rem   = defaultdict(dict)
+        loc_workers_rem = defaultdict(dict)
+        for skill, vals in res_vals.items():
+            res_rem[skill] = dict(zip(grid, vals))
+        for eq_id, vals in eq_vals.items():
+            eq_rem[eq_id] = dict(zip(grid, vals))
+        for loc_id, vals in loc_task_vals.items():
+            loc_tasks_rem[loc_id] = dict(zip(grid, vals))
+            loc_workers_rem[loc_id] = dict(zip(grid, loc_worker_vals[loc_id]))
 
         return res_rem, eq_rem, loc_tasks_rem, loc_workers_rem, grid
 
@@ -4359,6 +4436,62 @@ class Pert:
                 tracker = self.dose_trackers.get(skill)
                 if tracker:
                     tracker.consume(dose_rate, workers, eff)
+
+    def _no_candidate_can_start(self, ordered, time_index) -> bool:
+        """True when crews alone rule out every candidate at ``time_index``.
+
+        A necessary condition only, so it never changes which activities start:
+        :meth:`_fits_with_tentative` checks each required crew at every grid
+        point from the candidate's start, and the snapshot value there is
+        ``max(0, first-cell availability - consumption)``.  The first-cell
+        availability is at most ``availability_upper_bound(time_index)`` (the
+        period containing ``time_index``; 0 in a gap), so the snapshot value is
+        at most ``max(0, that bound - consumption at time_index)``.  If every
+        candidate needs more of some crew (counting its substitutes) than that,
+        none fits, nothing is applied, and the event selects nothing — so the
+        snapshot need not be built.
+        Candidates with zero duration (no grid points to check) and pools that
+        cannot be queried are never ruled out.
+        """
+        crew = self.crew_pool
+        if not ordered or not hasattr(crew, 'availability_upper_bound'):
+            return False
+        used: Dict[str, float] = {}
+        for act in self.ongoing:
+            s, e = act.returnAbsTimes()
+            if s is None or e is None or not (s <= time_index < e):
+                continue
+            actual = getattr(act, '_actual_resources', None)
+            consumption = actual if actual is not None else {
+                req['skill_type']: req['crew_count'] for req in act.getRequiredResources()
+            }
+            for skill, workers in consumption.items():
+                if workers > 0:
+                    used[skill] = used.get(skill, 0) + workers
+        free: Dict[str, float] = {}
+
+        def bound(skill):
+            if skill not in free:
+                free[skill] = max(0, crew.availability_upper_bound(skill, time_index)
+                                  - used.get(skill, 0))
+            return free[skill]
+
+        for act in ordered:
+            if self._effective_duration(act) <= 0:
+                return False
+            ruled_out = False
+            for req in act.getRequiredResources():
+                need = req['crew_count']
+                if need <= 0:
+                    continue
+                supply = bound(req['skill_type']) + sum(
+                    bound(alt) for alt in req.get('alternative_skill_types', []))
+                if supply < need:
+                    ruled_out = True
+                    break
+            if not ruled_out:
+                return False
+        return True
 
     def _fits_with_tentative(
         self,
@@ -4676,6 +4809,8 @@ class Pert:
             # path.  See test_bugfix_regressions.py::TestFirstStrategyMakespan and
             # dev-log RCPSP_ROBUSTNESS_2026-09-07.md §7.
             ordered = self._rank_by_value(candidates)
+            if self._no_candidate_can_start(ordered, time_index):
+                return []
 
             # One snapshot set across the whole window, split at every
             # candidate's finish so _apply_tentative charges the right intervals
@@ -4721,6 +4856,8 @@ class Pert:
                 ordered = self._rank_by_value_top_k(candidates, time_index)
             else:
                 ordered = self._shuffle_candidates(candidates)
+            if self._no_candidate_can_start(ordered, time_index):
+                return []
 
             # Build capacity snapshots across needed window.
             # Pre-compute candidate end times and pass them as extra boundaries
@@ -4758,7 +4895,10 @@ class Pert:
             selected = []
             dose_rem: dict = {}   # PD1: tentative dose drawn this time-step
             for act in ordered:
-                if _univ_min:
+                # Zero-duration work holds no crew over time (no grid points to
+                # check), so the shortcut below must not skip it: it may start
+                # even in a gap, as with the other strategies.
+                if _univ_min and self._effective_duration(act) > 0:
                     act_univ_skills = {
                         r['skill_type'] for r in act.getRequiredResources()
                         if r['crew_count'] > 0
@@ -4794,6 +4934,10 @@ class Pert:
                 time_index,
                 value_mode='value_based' if self.priorities else 'uniform'
             )
+            # The knapsack charges every candidate its crews at this instant,
+            # zero-duration work included, so such work waits for its crews
+            # here, also through a gap, where the other strategies start it at
+            # once (documented in pert.rst).
             tentative = optimizer.solve()
 
             max_end = time_index
@@ -6472,15 +6616,71 @@ class Pert:
         # Scan boundary grid points up through j's completion (TFP case).
         # Between consecutive boundary points capacity is constant, so checking
         # at each boundary is sufficient and avoids KeyErrors on non-boundary hours.
-        for t in _grid:
+        # The snapshot was built for work starting at t_n, so its later cells
+        # follow the running-work rule (a cell inside a gap does not limit
+        # running work); act_i would start at t, so the start rule is applied
+        # to the cell at t first (no start in a gap).
+        for k, t in enumerate(_grid):
             if t <= t_n or t >= j_end:
                 continue
-            if self._fits_with_tentative(act_i, t, res_rem, eq_rem, loc_tasks_rem, loc_workers_rem,
-                                         grid=_grid):
+            nxt = _grid[k + 1] if k + 1 < len(_grid) else t
+            closed = self._closed_at_start(act_i, t, nxt, res_rem, eq_rem, loc_tasks_rem)
+            saved = [(rem, key, rem[key][t]) for rem, key in closed if t in rem[key]]
+            for rem, key, _ in saved:
+                rem[key][t] = 0
+            try:
+                fits = self._fits_with_tentative(act_i, t, res_rem, eq_rem, loc_tasks_rem,
+                                                 loc_workers_rem, grid=_grid)
+            finally:
+                for rem, key, value in saved:
+                    rem[key][t] = value
+            if fits:
                 return t
 
         # GFP: i must start no earlier than when j finishes
         return j_end
+
+    def _closed_at_start(self, activity, t, nxt, res_rem, eq_rem, loc_tasks_rem):
+        """Snapshot entries at ``t`` that are closed for work *starting* at ``t``.
+
+        A snapshot built from an earlier time seeds the cell ``[t, nxt)`` with
+        the running-work rule, under which a cell inside a gap between
+        availability periods does not limit work.  Work starting at ``t``
+        follows the start rule instead (``*_in_cell`` with ``starts_here``):
+        it cannot start in a gap.
+
+        Args:
+            activity: The activity that would start at ``t``.
+            t: Its start, a grid point of the snapshot.
+            nxt: The next grid point (``t`` itself at the end of the grid).
+            res_rem, eq_rem, loc_tasks_rem: The snapshot's remaining capacity.
+
+        Returns:
+            list: ``(snapshot, key)`` pairs for every crew (including
+            substitutes), equipment item and zone ``activity`` uses whose
+            start-rule value at ``t`` is 0.  Pools without ``*_in_cell``
+            methods, and a zero-length cell, give none.
+        """
+        if nxt <= t:
+            return []
+        closed = []
+        crew = getattr(self.crew_pool, 'get_availability_in_cell', None)
+        if crew is not None:
+            for req in activity.getRequiredResources():
+                for skill in [req['skill_type']] + list(req.get('alternative_skill_types', [])):
+                    if skill in res_rem and crew(skill, t, nxt) == 0:
+                        closed.append((res_rem, skill))
+        equip = getattr(self.equipment_pool, 'get_availability_in_cell', None)
+        if equip is not None:
+            for eq in activity.getRequiredEquipment():
+                if eq['equipment_id'] in eq_rem and equip(eq['equipment_id'], t, nxt) == 0:
+                    closed.append((eq_rem, eq['equipment_id']))
+        locs = getattr(self.location_pool, 'get_capacity_in_cell', None)
+        if locs is not None:
+            for zone_id in activity.getZoneIds():
+                if zone_id in loc_tasks_rem and locs(zone_id, t, nxt)['max_tasks'] == 0:
+                    closed.append((loc_tasks_rem, zone_id))
+        return closed
 
     def _dynamic_rule_values(self, rule: str, eligible: list, t_n: datetime) -> list:
         """
@@ -6790,6 +6990,11 @@ class Pert:
         """
         spec = get_rule(priority_rule)
         rule = spec.key
+        if getattr(self, '_extended_metrics_stale', False):
+            # generateInfo(extended_metrics=False) deferred these; every named
+            # rule is evaluated here, so this is the one place to catch up.
+            self.calculate_extended_priority_metrics()
+            self._extended_metrics_stale = False
         if spec.kind == 'static':
             # Direction and metric come from the registry (priority_rules.py).
             # Ties are broken by mehh_8000_b; with reverse=True the tie-breaker

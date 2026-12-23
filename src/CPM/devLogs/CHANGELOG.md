@@ -2,6 +2,202 @@
 
 ## [Unreleased]
 
+### Behavior change — running work continues past the last availability period (2026-12-23)
+
+After the last availability period of a crew, equipment item or location,
+cells of the capacity snapshot read closed, but a single cell reaching past the
+period's end took the range minimum. So whether an activity could run on past
+the last period depended on unrelated work: crew X available 0-20 h, Q needing
+X for 25 h ran 0-25 h alone, and was never scheduled when an unrelated job
+ended at 22 h. Running work now treats the time after the last period like a
+gap between two periods: a cell wholly after it does not limit work already
+running (`outage_data.NO_LIMIT_IN_GAP`), so Q runs 0-25 h in both cases.
+Nothing can start after the last period, as before.
+
+- Closing those cells instead (refusing Q in both cases) was tried and
+  rejected: it makes work that overruns the availability horizon impossible to
+  schedule, so a late emergent job on the demo outage gives "cannot finish"
+  instead of a later finish.
+- With `doc/demos/rcpsp/comp_perf/sweep_schedules.py` (the demo outage, the 9
+  example plans and 24 random plans, 7 strategies: 238 schedules), the demo
+  outage and every example plan are unchanged. 11 schedules on 4 random plans
+  change, all of them plans that do not complete on either version: 10
+  complete one to five more activities, one completes five fewer.
+- Tests: `test_snapshot_speedups.py::TestAvailabilityGaps`
+  (`test_running_past_the_last_period_does_not_depend_on_unrelated_work`,
+  `test_nothing_starts_after_the_last_period`,
+  `test_a_cell_inside_a_gap_does_not_limit_running_work`).
+
+### Fix — gap rules in the pairwise start estimate and for zero-duration work (2026-12-23)
+
+- `_compute_pairwise_E` (used by the `wcs`, `acs` and `irsm` rules) scanned
+  later grid points of a snapshot built for work starting earlier, where a cell
+  inside a gap reads "no limit"; it could place a start inside a gap (12 h with
+  the crew away from 10 h to 20 h). It now applies the start rule at each
+  scanned point. This changes only these rules' priority values; none of the
+  238 sweep schedules changes.
+- `max_use_res_ranked` and `max_use_res_shuffled` skipped a zero-duration
+  candidate whose crew was in a gap (a capacity shortcut), while `first` and
+  `look_ahead` started it at once. Zero-duration work now starts in a gap under
+  all four; none of the sweep schedules changes. `md_knapsack` charges every
+  candidate its crews at the instant it starts, so it still waits; this is
+  documented in `pert.rst`.
+- Distribution JSON with text where a number belongs, including numeric text
+  such as `"median": "12"`, and `true`/`false`, now raises `ValueError`.
+- Tests: `test_snapshot_speedups.py::TestAvailabilityGaps`
+  (`test_the_pairwise_estimate_does_not_start_work_in_a_gap`,
+  `test_zero_duration_work_in_a_gap`);
+  `test_monte_carlo.py::TestDistributionJson::test_rejects_bad_json`.
+
+### Behavior change — the plan of record is a plain run with the rule (2026-12-23)
+
+The baseline policy took its order from a schedule run with the rule's values
+frozen as priorities, which gives a different schedule from a plain run with
+the rule in 175 of 520 plan-rule pairs tested (the example plans and the demo
+outage, every static rule). The order now comes from a plain run with the rule
+(its values only break ties), and replaying it gives that run's schedule in 515
+of the 520; the other 5, all resource-based rules on the demo outage, finish
+within 1 h of it. `planned_duration` can therefore change for a given rule.
+
+- Tests: `test_monte_carlo.py::TestPlanOfRecord::test_plan_of_record_is_a_plain_run_with_the_rule`;
+  `test_planned_duration_is_the_rules_schedule` now compares with a plain run.
+
+### Behavior change — sampled durations change for a given seed (2026-12-23)
+
+Each activity's random stream was keyed by a 32-bit hash of its id, so two
+ids could share a stream. It is now keyed by the id itself; the draws for a
+given seed are different from before, and still unchanged when other
+activities' distributions are added or removed.
+
+### Fix — Monte Carlo input and worker errors (2026-12-23)
+
+- A distribution with a non-list `values`, `weights` or `probabilities`, or a
+  null or non-numeric text value, raised `TypeError` without the activity id;
+  it now raises the documented `ValueError`, naming the activity. (Numeric text
+  such as `"12"` was still accepted; see the 2026-12-23 fix above.)
+- An error raised by a sample inside a worker was reported as "worker
+  processes could not run" and every sample was rerun in one process; only a
+  failure to run the workers (`BrokenProcessPool`, `OSError`) falls back now.
+- Each worker receives only its own samples' draws, not the whole matrix.
+- Tests: `test_monte_carlo.py` (`test_rejects_bad_json`,
+  `test_bad_json_names_the_activity`, `test_an_error_in_a_sample_is_not_a_start_failure`,
+  `test_each_worker_gets_only_its_draws`).
+
+### Fix — Monte Carlo runs with a randomized strategy are reproducible (2026-12-22)
+
+`sgs='max_use_res_shuffled'` and the `random` priority rule draw from Python's
+`random` module, which was seeded only when the plan was built: the same seed
+gave different results on a second run, and parallel runs differed from serial
+ones. `run_monte_carlo` now seeds `random` from the seed and the sample number
+before the planned run and every sample, and restores the caller's `random`
+state on return.
+
+- Tests: `test_monte_carlo.py::TestRunnerContract::test_randomized_strategies_are_reproducible`
+  (serial against three workers, shuffled strategy and `random` rule).
+
+### Fix — an incomplete planned schedule is reported as not finished (2026-12-22)
+
+When the planned schedule itself could not complete every activity,
+`planned_duration` was the partial schedule's end, so the plan looked finite and
+`probability_of_meeting_plan` was meaningless. The run now logs a warning,
+sets `MonteCarloResult.planned_complete = False` and `planned_duration = inf`;
+`to_dict` reports `planned_complete`, and `null` for the planned duration and
+`probability_of_meeting_plan`.
+
+### Fix — crossing a gap no longer depends on unrelated activities (2026-12-22)
+
+The gap rule below was applied to every cell of the capacity snapshot, and the
+snapshot's cells are cut at the ends of all running work. So whether an activity
+could start before a gap and run on through it depended on whether an unrelated
+activity happened to end inside the gap: one such activity moved a 25 h job from
+0 h to 20 h. A cell wholly inside a gap also read 0 (also on `devel`), so two
+unrelated activities ending in the gap had the same effect.
+
+- The start rule now applies only to the cell where the candidates start.
+- Later cells keep the range minimum, and a cell wholly inside a gap between
+  two periods does not limit work running through it
+  (`outage_data.NO_LIMIT_IN_GAP`).
+- `get_*_in_cell` take `starts_here` (default `True`, the start rule).
+- With `sweep_schedules.py` (238 schedules, see above), the demo outage and
+  every example plan are unchanged. 8 schedules on 3 random plans change, all
+  plans that do not complete on either version: on random plan 17 the finish
+  moves from 224 h to 109.5 h under `first`/GRPW and `look_ahead`, and 1.5 h to
+  5.5 h earlier under four other strategies; on random plan 16 `first`/GRPW
+  finishes at 245 h instead of 268 h; on random plan 15 `first`/GRPW completes
+  one more activity. (An earlier account, "one random plan finishes 1.5 h
+  earlier", covered three strategies only.)
+- Tests: `test_snapshot_speedups.py::TestAvailabilityGaps`
+  (`test_crossing_a_gap_does_not_depend_on_unrelated_work`,
+  `test_a_cell_inside_a_gap_does_not_limit_running_work`).
+
+### Behavior change — work does not start in a gap between availability periods (2026-12-22)
+
+An activity now starts only at a time that lies inside an availability period
+of every crew, equipment item and location it needs. Before, the range lookup
+behind the capacity snapshot took the minimum over the periods *overlapping*
+the activity and ignored gaps, so work could start in a gap when the next
+period began shortly after (in `example_10.json`, C101 started at 07:13 although
+HP_TECH is available from 08:00; it now starts at 08:00).
+
+- Work already running may still continue into a gap, as before.
+- Two periods 60 s or less apart (`23:59:59` → `00:00:00`) are continuous
+  (`outage_data.GAP_TOLERANCE`).
+- Only the scheduler's feasibility check changed (`get_*_in_cell`,
+  `*_on_grid`). `get_*_in_range` is unchanged; the constrained-chain analytics
+  use it over the whole schedule horizon.
+- With `sweep_schedules.py` (238 schedules), the demo outage and every example
+  plan are unchanged. 13 schedules on 3 random plans change: random plan 17
+  finishes 1 h to 3.5 h later under six strategies, one strategy on random plan
+  6 finishes 7.5 h later, and 6 more schedules move activities without changing
+  the finish.
+- Tests: `test_snapshot_speedups.py::TestAvailabilityGaps`.
+
+### Performance — capacity snapshots 1.2x to 1.5x faster per Monte Carlo sample (2026-12-22)
+
+`_build_capacity_snapshots` was 55% of a Monte Carlo sample's time, and 45% of
+scheduling events selected nothing.
+
+- The pools compute availability on the whole snapshot grid in one pass per
+  crew type (`availability_on_grid`, `capacity_on_grid`) instead of one range
+  lookup per cell; consumption is applied over an index range.
+- `_no_candidate_can_start` skips the snapshot when crew counts alone
+  (`availability_upper_bound`) rule out every candidate.
+- Measured with `doc/demos/rcpsp/comp_perf/benchmark_monte_carlo.py` (one
+  process, best of 3), before → after: demo outage 0.0108 → 0.0070 s per sample
+  (1.5x); synthetic 1,000 activities 0.144 → 0.114 s (1.3x); synthetic 3,000
+  activities 0.597 → 0.511 s (1.2x). An earlier figure of 1.6x (0.47 → 0.30 s)
+  came from a plan that was not kept; these replace it.
+- The 238 schedules of `sweep_schedules.py` are identical before and after.
+- Tests: `test_snapshot_speedups.py` compares the grid methods with the range
+  lookups and whole schedules (including the critical chain, total float,
+  knapsack and look-ahead strategies, and re-plans) with each speedup off.
+
+### Feature — native Monte Carlo of the resource-constrained schedule (2026-12-18)
+
+New module `monte_carlo.py`, exported from `CPM`: `run_monte_carlo`,
+`Empirical`, `ThreePoint`, `LogNormal`, `distribution_from_dict`,
+`MonteCarloResult`. Each sample draws activity durations, runs
+`calculateScheduleWithResources` and records the finish and the
+resource-constrained critical chain; the result gives finish percentiles, the
+chance of finishing by a date and a criticality index. No RAVEN install is
+needed. Manual: `doc/web/source/include/ScheduleManagement/monte_carlo.rst`.
+Demo: `doc/demos/rcpsp/outage_demo/monte_carlo_forecast.py`.
+
+- **Priority policy.** `'baseline'` (default) dispatches every sample in the
+  order the planned schedule started the activities (plan of record);
+  `'per_sample'` re-ranks from each sample's durations, as `BaseCPMmodel` does,
+  and gives the same finishes on the same draws (tested).
+- **Incomplete samples** (missed windows, exhausted budgets) count as not
+  finished, with the blocking activities named, rather than being dropped.
+- **Parallel runs.** `n_workers='auto'` uses the cores when the run is long
+  enough; results do not depend on the number of workers; it falls back to
+  one process, with a warning, when workers cannot start.
+- **`Pert.set_durations(..., extended_metrics=False)`** defers the extended
+  priority metrics until a rule first reads them (`_extended_metrics_stale`),
+  which saved about 1 s per sample at 3,000 activities. The default is
+  unchanged.
+- Tests: `test_monte_carlo.py`.
+
 ### Correctness — replan partial-CPM recomputes priority metrics (RP-l) (2026-09-03, round 2)
 
 Finding RP-l (`devLogs/PERT_MANUAL_REVIEW_2026-09-03.md`). `_generate_info_from`

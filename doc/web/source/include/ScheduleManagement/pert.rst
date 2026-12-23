@@ -183,7 +183,24 @@ schedule generation scheme. Time advances only to the next meaningful event,
 such as an activity completion, an availability-period boundary, or the early
 start of a waiting activity, rather than hour by hour. At each event, the
 eligible activities are ranked by a priority value and started while the
-resources allow. The method accepts the following parameters:
+resources allow.
+
+Crews, equipment, and locations can have several availability periods, for
+example one per shift. An activity starts only at a time that lies inside an
+availability period of everything it needs; it never starts in a gap between
+periods, and it waits for the next period to begin instead. Once started, an
+activity may run on into a gap and through it, whatever other work is running,
+and likewise on past the end of the last period. Nothing starts after the last
+period.
+An activity of zero duration is the exception to the gap rule: it holds no crew
+over time, so it starts inside a gap as soon as it is ready. The
+``md_knapsack`` strategy differs here: it charges every candidate its crews at
+the instant it starts, zero-duration work included, so under it such work
+waits for its crews, through a gap too. Two periods that are 60 seconds or less
+apart, such as one that ends at 23:59:59 and the next that starts at 00:00:00,
+are treated as continuous.
+
+The method accepts the following parameters:
 
 - **sgs** (string): the candidate-selection strategy used at each event
   (**default**: ``max_use_res_ranked``).
@@ -230,8 +247,12 @@ at its earliest feasible time, in that order.
 Scenario updates, multi-mode, and replanning
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-- **set_durations(new_durations)**: update the activity durations (for
-  example, from a RAVEN sample) and recompute all CPM values.
+- **set_durations(new_durations, extended_metrics=True)**: update the activity
+  durations (for example, from a RAVEN sample) and recompute all CPM values.
+  With ``extended_metrics=False`` the extended priority metrics are not
+  recomputed at once; they are recomputed automatically the first time a
+  priority rule reads them. The Monte Carlo forecast (:ref:`sec-monte-carlo`)
+  uses this to keep each sample cheap.
 - **set_modes(mode_assignments)**: apply named execution modes to activities
   and recompute all CPM values.
 - **set_priorities(priorities)**: update the external priority map used to

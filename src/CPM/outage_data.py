@@ -7,6 +7,7 @@ equipment, and locations throughout a nuclear outage.
 
 import copy
 import json
+from bisect import bisect_left, bisect_right
 from datetime import datetime, timedelta
 from typing import List, Dict, Optional, Tuple
 
@@ -487,6 +488,106 @@ def load_outage_data(filepath: str) -> OutageData:
     return OutageData.from_json_file(filepath)
 
 
+GAP_TOLERANCE = timedelta(seconds=60)
+"""Gaps between availability periods up to this long count as continuous.
+
+Periods conventionally end at ``23:59:59`` and the next starts at
+``00:00:00``; that one-second join is not a real gap in availability.
+"""
+
+
+NO_LIMIT_IN_GAP = 10 ** 9
+"""Capacity of a snapshot cell of running work that no period covers.
+
+Work already running may continue through a gap between two periods, and on
+past the last period, and nothing can start in either, so such a cell does
+not limit the work running through it.  A large count rather than infinity
+keeps the snapshot values integers.
+"""
+
+
+def _inside_gap(periods, start: datetime, end: datetime) -> bool:
+    """True when ``[start, end)`` overlaps no period and lies after one.
+
+    That is a cell inside a gap between two periods or after the last one:
+    work already running there is not limited (:data:`NO_LIMIT_IN_GAP`).
+    """
+    before = False
+    for period in periods:
+        if period['start_date'] < end and start < period['end_date']:
+            return False
+        if period['end_date'] <= start:
+            before = True
+    return before
+
+
+def _seed_cells(periods, cells: List, grid: List[datetime], closed=0) -> List:
+    """Snapshot values for the cells of ``grid`` from their range minimums.
+
+    Args:
+        periods: The pool's availability periods.
+        cells: Range minimum of each cell ``[grid[i], grid[i + 1])``, ``None``
+            where no period overlaps it (:func:`_cell_minimums`).
+        grid: The snapshot grid.
+        closed: The value of a closed cell.
+
+    Returns:
+        list: One value per cell.  The first cell is where work starts:
+        ``closed`` when it starts in a gap or after the last period
+        (:func:`_start_covered`), or overlaps no period.  Later cells are
+        work already running: the range minimum, :data:`NO_LIMIT_IN_GAP` when
+        the cell lies wholly inside a gap between two periods or after the
+        last period, and ``closed`` before the first period.
+    """
+    out = []
+    for i, value in enumerate(cells):
+        if i == 0:
+            out.append(value if (value is not None and _start_covered(periods, grid[0]))
+                       else closed)
+        elif value is None:
+            out.append(NO_LIMIT_IN_GAP if _inside_gap(periods, grid[i], grid[i + 1])
+                       else closed)
+        else:
+            out.append(value)
+    return out
+
+
+def _start_covered(periods, start: datetime) -> bool:
+    """True when work can start at ``start``: inside a period, or at most
+    :data:`GAP_TOLERANCE` before the next one.  ``periods`` sorted by start."""
+    for period in periods:
+        if period['start_date'] <= start < period['end_date']:
+            return True
+        if start < period['start_date']:
+            return period['start_date'] - start <= GAP_TOLERANCE
+    return False
+
+
+def _cell_minimums(periods, key: str, grid: List[datetime], skip_none: bool = False) -> List:
+    """Minimum of ``period[key]`` over the periods overlapping each grid cell.
+
+    Cell ``i`` is the half-open interval ``[grid[i], grid[i + 1])`` (``grid``
+    sorted and strictly increasing), so there are ``len(grid) - 1`` cells.
+    Same rule as the ``*_in_range`` methods: a period overlaps a cell when
+    ``start < cell_end and cell_start < end``.  A cell no period overlaps is
+    ``None``; with ``skip_none`` periods whose value is ``None`` are ignored.
+    One pass over the periods with binary search, instead of one call per cell.
+    """
+    n_cells = max(len(grid) - 1, 0)
+    out: List = [None] * n_cells
+    for period in periods:
+        value = period.get(key) if skip_none else period[key]
+        if value is None:
+            continue
+        lo = max(bisect_right(grid, period['start_date']) - 1, 0)   # grid[i+1] > start
+        hi = min(bisect_left(grid, period['end_date']), n_cells)    # grid[i] < end
+        for i in range(lo, hi):
+            current = out[i]
+            if current is None or value < current:
+                out[i] = value
+    return out
+
+
 class DoseBudgetTracker:
     """
     Pool-level consumable dose budget tracker for a single skill group.
@@ -693,6 +794,82 @@ class ResourceAvailability:
                 min_availability = min(min_availability, period['available_count'])
         return min_availability if min_availability != float('inf') else 0
 
+    def get_availability_in_cell(self, start: datetime, end: datetime,
+                                 starts_here: bool = True) -> int:
+        """The scheduler's availability for a snapshot cell ``[start, end)``.
+
+        Parameters
+        ----------
+        start, end : datetime
+            The cell.
+        starts_here : bool, optional
+            ``True`` (default) for the cell where work starts: 0 when
+            ``start`` falls in a gap between periods (work cannot start
+            before the crew is there), otherwise
+            :meth:`get_availability_in_range`.  ``False`` for a later cell of
+            work already running, which may continue into a gap and on past
+            the last period: :meth:`get_availability_in_range`, or
+            :data:`NO_LIMIT_IN_GAP` when the cell lies wholly inside a gap
+            between two periods or after the last period.
+            Gaps of at most :data:`GAP_TOLERANCE` count as continuous.
+
+        Returns
+        -------
+        int
+        """
+        if not starts_here:
+            if _inside_gap(self.periods, start, end):
+                return NO_LIMIT_IN_GAP
+            return self.get_availability_in_range(start, end)
+        if not _start_covered(self.periods, start):
+            return 0
+        return self.get_availability_in_range(start, end)
+
+    def availability_upper_bound(self, start: datetime) -> int:
+        """Largest value ``get_availability_in_cell(start, end)`` can take for any ``end > start``.
+
+        Parameters
+        ----------
+        start : datetime
+            Where work would start.
+
+        Returns
+        -------
+        int
+            The count of the period containing ``start`` or, inside a join of
+            at most :data:`GAP_TOLERANCE`, of the next period; 0 in a real gap
+            and after the last period.
+        """
+        if not _start_covered(self.periods, start):
+            return 0
+        for period in self.periods:
+            if period['start_date'] <= start < period['end_date'] or start < period['start_date']:
+                return period['available_count']
+        return 0
+
+    def availability_on_grid(self, grid: List[datetime]) -> List[int]:
+        """Availability for each point of a sorted, strictly increasing grid.
+
+        Parameters
+        ----------
+        grid : list of datetime
+            Grid points; cell ``i`` is ``[grid[i], grid[i + 1])`` and work
+            starts in cell 0.
+
+        Returns
+        -------
+        list of int
+            One value per point.  The first point, where work starts, gets
+            ``get_availability_in_cell(grid[0], grid[1])``; the other points
+            but the last get ``get_availability_in_cell(grid[i], grid[i + 1],
+            starts_here=False)``, since work already running may continue into
+            a gap; the last point gets ``get_availability_at(grid[-1])``.
+            Equal to calling those per point, in one pass.
+        """
+        cells = _cell_minimums(self.periods, 'available_count', grid)
+        return (_seed_cells(self.periods, cells, grid)
+                + [self.get_availability_at(grid[-1])])
+
     def get_max_availability(self) -> int:
         """
         Get maximum availability across all periods.
@@ -894,6 +1071,50 @@ class EquipmentAvailability:
                 min_availability = min(min_availability, period['quantity_available'])
         return min_availability if min_availability != float('inf') else 0
 
+    def get_availability_in_cell(self, start: datetime, end: datetime,
+                                 starts_here: bool = True) -> int:
+        """The scheduler's availability of the equipment in a snapshot cell.
+
+        Parameters
+        ----------
+        start, end : datetime
+            The cell, ``[start, end)``.
+        starts_here : bool, optional
+            ``True`` (default) for the cell where work starts, ``False`` for
+            a later cell of work already running.
+
+        Returns
+        -------
+        int
+            Units available, by the rule of
+            ``ResourceAvailability.get_availability_in_cell``.
+        """
+        if not starts_here:
+            if _inside_gap(self.periods, start, end):
+                return NO_LIMIT_IN_GAP
+            return self.get_availability_in_range(start, end)
+        if not _start_covered(self.periods, start):
+            return 0
+        return self.get_availability_in_range(start, end)
+
+    def availability_on_grid(self, grid: List[datetime]) -> List[int]:
+        """Availability of the equipment for each grid point.
+
+        Parameters
+        ----------
+        grid : list of datetime
+            Sorted, strictly increasing grid points; work starts in cell 0.
+
+        Returns
+        -------
+        list of int
+            One value per point, by the rule of
+            ``ResourceAvailability.availability_on_grid``.
+        """
+        cells = _cell_minimums(self.periods, 'quantity_available', grid)
+        return (_seed_cells(self.periods, cells, grid)
+                + [self.get_availability_at(grid[-1])])
+
 
     def get_max_availability(self) -> int:
         """Get maximum availability across all periods."""
@@ -1085,6 +1306,63 @@ class LocationAvailability:
             'max_workers': (min_workers if (min_workers != float('inf') and seen_workers_limit) else None)
         }
 
+    def get_capacity_in_cell(self, start: datetime, end: datetime,
+                             starts_here: bool = True) -> Dict:
+        """The scheduler's capacity of the location in a snapshot cell.
+
+        Parameters
+        ----------
+        start, end : datetime
+            The cell, ``[start, end)``.
+        starts_here : bool, optional
+            ``True`` (default) for the cell where work starts, ``False`` for
+            a later cell of work already running.
+
+        Returns
+        -------
+        dict
+            ``{'max_tasks': int, 'max_workers': int or None}``.  Where work
+            starts: closed (0 tasks, 0 workers) in a gap, else
+            :meth:`get_capacity_in_range`.  With ``starts_here=False``:
+            :meth:`get_capacity_in_range`, or no limit
+            (:data:`NO_LIMIT_IN_GAP` tasks, unlimited workers) when the cell
+            lies wholly inside a gap between two periods or after the last
+            period.  See ``ResourceAvailability.get_availability_in_cell``.
+        """
+        if not starts_here:
+            if _inside_gap(self.periods, start, end):
+                return {'max_tasks': NO_LIMIT_IN_GAP, 'max_workers': None}
+            return self.get_capacity_in_range(start, end)
+        if not _start_covered(self.periods, start):
+            return {'max_tasks': 0, 'max_workers': 0}
+        return self.get_capacity_in_range(start, end)
+
+    def capacity_on_grid(self, grid: List[datetime]) -> Tuple[List[int], List[Optional[int]]]:
+        """Capacity of the location for each grid point.
+
+        Parameters
+        ----------
+        grid : list of datetime
+            Sorted, strictly increasing grid points; work starts in cell 0.
+
+        Returns
+        -------
+        tuple of (list of int, list of int or None)
+            ``(max_tasks, max_workers)``, one value per point:
+            ``get_capacity_in_cell`` for the first cell and with
+            ``starts_here=False`` for the later ones, and ``get_capacity_at``
+            for the last point, as in
+            ``ResourceAvailability.availability_on_grid``.  ``max_workers`` is
+            ``None`` where no limit applies.
+        """
+        tasks = _cell_minimums(self.periods, 'max_concurrent_tasks', grid)
+        workers = _cell_minimums(self.periods, 'max_concurrent_workers', grid, skip_none=True)
+        last = self.get_capacity_at(grid[-1])
+        if workers and not _start_covered(self.periods, grid[0]):
+            workers[0] = 0                     # closed where work would start
+        return (_seed_cells(self.periods, tasks, grid) + [last['max_tasks']],
+                workers + [last['max_workers']])
+
 
     def is_accessible_at(self, timestamp: datetime) -> bool:
         """
@@ -1228,6 +1506,75 @@ class ResourcePool:
         if skill_type not in self.resources:
             return 0
         return self.resources[skill_type].get_availability_in_range(start, end)
+
+    def get_availability_in_cell(self, skill_type: str, start: datetime, end: datetime,
+                                 starts_here: bool = True) -> int:
+        """
+        The scheduler's availability of one crew in one snapshot cell.
+
+        Parameters
+        ----------
+        skill_type : str
+            The crew to query.
+        start, end : datetime
+            The cell, ``[start, end)``.
+        starts_here : bool
+            True for the cell where work would start (closed in a gap), False
+            for a later cell (inside a gap it does not limit running work).
+
+        Returns
+        -------
+        int
+            Units available (see :meth:`ResourceAvailability.get_availability_in_cell`);
+            0 for an unknown crew.
+        """
+        if skill_type not in self.resources:
+            return 0
+        return self.resources[skill_type].get_availability_in_cell(start, end, starts_here)
+
+    def availability_upper_bound(self, skill_type: str, start: datetime) -> int:
+        """
+        Most crew any cell starting at ``start`` can have.
+
+        Parameters
+        ----------
+        skill_type : str
+            The crew to query.
+        start : datetime
+            Where the cell starts.
+
+        Returns
+        -------
+        int
+            Upper bound of :meth:`get_availability_in_cell` from ``start``
+            (see :meth:`ResourceAvailability.availability_upper_bound`); 0 for
+            an unknown crew.
+        """
+        if skill_type not in self.resources:
+            return 0
+        return self.resources[skill_type].availability_upper_bound(start)
+
+    def availability_on_grid(self, skill_type: str, grid: List[datetime]) -> List[int]:
+        """
+        The scheduler's availability of one crew on a grid.
+
+        Parameters
+        ----------
+        skill_type : str
+            The crew to query.
+        grid : list of datetime
+            Sorted grid points; cell ``i`` is ``[grid[i], grid[i+1])`` and
+            work starts in cell 0.
+
+        Returns
+        -------
+        list of int
+            One value per point (see :meth:`ResourceAvailability.availability_on_grid`);
+            all 0 for an unknown crew.
+        """
+        if skill_type not in self.resources:
+            return [0] * len(grid)
+        return self.resources[skill_type].availability_on_grid(grid)
 
     def get_all_skills(self) -> List[str]:
         """Return a list of all skill types in the pool."""
@@ -1406,6 +1753,53 @@ class EquipmentPool:
         if equipment_id not in self.equipment:
             return 0
         return self.equipment[equipment_id].get_availability_in_range(start, end)
+
+    def get_availability_in_cell(self, equipment_id: str, start: datetime, end: datetime,
+                                 starts_here: bool = True) -> int:
+        """
+        The scheduler's availability of one piece of equipment in one snapshot cell.
+
+        Parameters
+        ----------
+        equipment_id : str
+            The piece of equipment to query.
+        start, end : datetime
+            The cell, ``[start, end)``.
+        starts_here : bool
+            True for the cell where work would start (closed in a gap), False
+            for a later cell (inside a gap it does not limit running work).
+
+        Returns
+        -------
+        int
+            Units available (see :meth:`EquipmentAvailability.get_availability_in_cell`);
+            0 for an unknown piece of equipment.
+        """
+        if equipment_id not in self.equipment:
+            return 0
+        return self.equipment[equipment_id].get_availability_in_cell(start, end, starts_here)
+
+    def availability_on_grid(self, equipment_id: str, grid: List[datetime]) -> List[int]:
+        """
+        The scheduler's availability of one piece of equipment on a grid.
+
+        Parameters
+        ----------
+        equipment_id : str
+            The piece of equipment to query.
+        grid : list of datetime
+            Sorted grid points; cell ``i`` is ``[grid[i], grid[i+1])`` and
+            work starts in cell 0.
+
+        Returns
+        -------
+        list of int
+            One value per point (see :meth:`EquipmentAvailability.availability_on_grid`);
+            all 0 for an unknown piece of equipment.
+        """
+        if equipment_id not in self.equipment:
+            return [0] * len(grid)
+        return self.equipment[equipment_id].availability_on_grid(grid)
 
     def get_all_equipment_ids(self) -> List[str]:
         """Return a list of all equipment IDs in the pool."""
@@ -1592,6 +1986,55 @@ class LocationPool:
         if location_id not in self.locations:
             return {'max_tasks': 0, 'max_workers': None}
         return self.locations[location_id].get_capacity_in_range(start, end)
+
+    def get_capacity_in_cell(self, location_id: str, start: datetime, end: datetime,
+                             starts_here: bool = True) -> Dict:
+        """
+        The scheduler's capacity of one location in one snapshot cell.
+
+        Parameters
+        ----------
+        location_id : str
+            The location to query.
+        start, end : datetime
+            The cell, ``[start, end)``.
+        starts_here : bool
+            True for the cell where work would start, False for a later cell.
+
+        Returns
+        -------
+        dict
+            ``{'max_tasks': int, 'max_workers': int or None}`` (see
+            :meth:`LocationAvailability.get_capacity_in_cell`); for an unknown
+            location ``max_tasks`` is 0 (closed) and ``max_workers`` None.
+        """
+        if location_id not in self.locations:
+            return {'max_tasks': 0, 'max_workers': None}
+        return self.locations[location_id].get_capacity_in_cell(start, end, starts_here)
+
+    def capacity_on_grid(self, location_id: str, grid: List[datetime]):
+        """
+        The scheduler's capacity of one location on a grid.
+
+        Parameters
+        ----------
+        location_id : str
+            The location to query.
+        grid : list of datetime
+            Sorted grid points; cell ``i`` is ``[grid[i], grid[i+1])``.
+
+        Returns
+        -------
+        tuple of (list of int, list of int or None)
+            ``(max_tasks, max_workers)``, one value per point (see
+            :meth:`LocationAvailability.capacity_on_grid`).  For an unknown
+            location each cell is as :meth:`get_capacity_in_cell` gives it
+            (closed, no worker limit) and the last point as
+            :meth:`get_capacity` (0, 0).
+        """
+        if location_id not in self.locations:
+            return [0] * len(grid), [None] * (len(grid) - 1) + [0]
+        return self.locations[location_id].capacity_on_grid(grid)
 
     def is_accessible_at(self, location_id: str, timestamp: datetime) -> bool:
         """
