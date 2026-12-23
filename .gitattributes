@@ -1,0 +1,3 @@
+# P6 export fixture: keep the exact bytes (Windows-1252, CRLF) on every platform
+doc/demos/rcpsp/p6_import/*.xer -text
+doc/demos/rcpsp/p6_import/*.json text eol=lf

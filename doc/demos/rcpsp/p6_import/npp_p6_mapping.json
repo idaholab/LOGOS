@@ -1,0 +1,18 @@
+{
+  "description": "Outage demo (synthetic): where the P6 export keeps plant fields.",
+  "activity_codes": {
+    "location_id": "Work Location",
+    "hold_point_type": "Hold Point"
+  },
+  "task_udfs": {
+    "dose_rate_mrem_per_hour": "Dose Rate (mrem/h)",
+    "zone_ids": "Work Zones",
+    "required_system_states": "Required System States",
+    "mobilization_lead_hours": "Mobilization Lead (h)",
+    "time_windows": "Work Windows (h)"
+  },
+  "wbs_group": {
+    "source": "wbs",
+    "level": 1
+  }
+}
