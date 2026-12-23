@@ -74,10 +74,13 @@ The run is seeded, so it reproduces exactly.
   order; this study doesn't use it yet. Offering a re-planned impact next to the
   plan-of-record one would bound those cases from below.
 - **No insertion times.** Each scenario gives the insertion point as a task pair,
-  with no planned start or finish and no detection time. So Stage E skips its
-  resource-conflict check, the defer option never sees a conflict, insert-now
-  reads "Insertion point: TBD", and no earliest start is sent to the adapter: the
-  job starts as soon as its predecessor finishes.
+  with no planned start or finish. So Stage E skips its resource-conflict check,
+  the defer option never sees a conflict, and insert-now reads "Insertion
+  point: TBD". Stage E does send an earliest start, from each job's detection
+  time (237, 61 and 25 h), but none of them binds: each job's predecessor
+  finishes later, so the job starts as soon as its predecessor finishes, and
+  the adapter adds no "held" note. The results would change if a detection
+  time fell after the predecessor's finish.
 - **Greedy dispatch.** The scheduler is a heuristic, so a small change can move a
   tight plan between its sequences. Keeping the plan's order removes most of that,
   and no insertion in this study gives a negative delay. A job of zero length
@@ -93,9 +96,15 @@ The run is seeded, so it reproduces exactly.
 ## Running it
 
 It needs a DACKAR checkout with the Stage E schedule-engine interface, contract
-version 1.2 (DACKAR commit `fedb1003` or later; the recorded results were made
-with `d739af3d` and are unchanged with `fedb1003`). The script also calls three private helpers, so a
-change to them can break it without breaking either package's tests:
+version 1.2: DACKAR commit `925fcd44`, which the `DACKAR integration` CI job
+pins. The recorded results were made with `d739af3d` and reproduce exactly with
+`925fcd44`. They are not yet those of DACKAR's main branch: DACKAR's outage
+branches regenerate the Millbrook Unit 2 dataset, which changes three recorded
+jobs (the total resource-constrained delay goes from 65 to 62 h). The results,
+the pin and this paragraph will move together once those branches merge, and
+`test_case_study_headlines.py` fails until they do. The script also calls three
+private helpers, so a change to them can break it without breaking either
+package's tests:
 LOGOS's `CPM.monte_carlo._baseline_priorities`, and the Millbrook Unit 2
 example's `_ground_truth` and `_activity`. By default the script looks for
 `../DACKAR` next to this LOGOS checkout; set `DACKAR_ROOT` to point elsewhere.

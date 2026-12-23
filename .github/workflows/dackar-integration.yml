@@ -17,7 +17,7 @@ concurrency:
 
 env:
   # DACKAR commit with schedule-engine contract version 1.2.
-  DACKAR_REF: fedb1003d526dd50d1a78f81e74cdd40655340cf
+  DACKAR_REF: 925fcd441ed1a5bed1e9ab2160e4ea75156a46fc
 
 jobs:
   adapter-and-case-study:
@@ -48,10 +48,12 @@ jobs:
             pydantic scipy pytest
 
       - name: Check that DACKAR's contract is importable
+        # Same major version, as the adapter requires; the exact versions are
+        # printed, and test_contract_version_matches_dackar compares them.
         env:
           PYTHONPATH: ${{ github.workspace }}/src:${{ github.workspace }}/DACKAR/src
         run: |
-          python -c "import dackar.outage.schedule_engine as e; from CPM.dackar_adapter import CONTRACT_VERSION as v; assert e.CONTRACT_VERSION == v, (e.CONTRACT_VERSION, v); print('contract', v)"
+          python -c "import dackar.outage.schedule_engine as e; from CPM.dackar_adapter import CONTRACT_VERSION as v; assert e.CONTRACT_VERSION.split('.')[0] == v.split('.')[0], (e.CONTRACT_VERSION, v); print('contract', e.CONTRACT_VERSION, 'adapter', v)"
 
       - name: Adapter, end-to-end and case-study tests
         working-directory: tests/unit_tests/CPM

@@ -318,6 +318,8 @@ class TestAssessInsertion:
         ({"emergent_task": {"task_id": None}}, ValueError, "task_id"),
         ({"emergent_task": {"planned_duration_hours": None}}, ValueError, "planned_duration_hours"),
         ({"emergent_task": {"planned_duration_hours": -1}}, ValueError, "planned_duration_hours"),
+        # DACKAR's contract requires a positive duration.
+        ({"emergent_task": {"planned_duration_hours": 0.0}}, ValueError, "must be > 0"),
         ({"emergent_task": {"task_id": "T11"}}, ValueError, "already exists"),
         ({"insertion": {"after_task_id": "NOPE"}}, KeyError, "NOPE"),
         ({"insertion": {"lead_hours": -2}}, ValueError, "lead_hours"),
@@ -377,6 +379,30 @@ class TestEarliestStart:
         assert early["planned_finish_hours"] == pytest.approx(free["planned_finish_hours"])
         assert zero["planned_finish_hours"] == pytest.approx(free["planned_finish_hours"])
         assert not any("cannot start before" in n for n in zero["notes"])
+        # T11 finishes long after 1 h, so the earliest start does not bind.
+        assert not any("cannot start before" in n for n in early["notes"])
+
+    def test_it_is_noted_only_when_it_binds(self, adapter):
+        # After START the job could start at 0 h, so 5 h holds it.
+        binding = self._planned(adapter, after_task_id=None, earliest_start_hours=5.0)
+        assert any("cannot start before 5 h" in n for n in binding["notes"])
+        starts = self._starts(adapter)
+        t11 = adapter._plan_pert("RF-22", "working").task_to_activity["T11"]
+        t11_finish = starts["T11"] + float(t11.duration)
+        below = self._planned(adapter, earliest_start_hours=t11_finish - 1.0)
+        assert not any("cannot start before" in n for n in below["notes"])
+        above = self._planned(adapter, earliest_start_hours=t11_finish + 1.0)
+        assert any("cannot start before" in n for n in above["notes"])
+
+    @pytest.mark.parametrize("value", [1e4, 1e6, 1e9, float(2 ** 63)])
+    def test_a_start_past_the_horizon_is_an_error(self, adapter, value):
+        # The demo's last availability period ends at 432 h.
+        with pytest.raises(ValueError, match="horizon|latest date"):
+            self._planned(adapter, earliest_start_hours=value)
+
+    def test_a_start_inside_the_horizon_is_accepted(self, adapter):
+        resp = self._planned(adapter, earliest_start_hours=431.0)
+        assert resp["baseline_finish_hours"] == pytest.approx(319.0)
 
     def test_the_plan_of_record_order_waits_for_it(self, adapter):
         # After T01 (finishes early) but held until 200 h: the job joins the
@@ -426,10 +452,17 @@ class TestEarliestStart:
 
 class TestPlannedSchedule:
 
-    def test_it_is_the_baseline_the_impact_is_measured_against(self, adapter):
+    @pytest.mark.parametrize("rule,finish", [("", 319.0), ("grpw", None)])
+    def test_it_is_the_baseline_the_impact_is_measured_against(self, rule, finish):
+        # With 'grpw' the plan-of-record baseline differs from a plain run
+        # with the rule (9 tasks start at other times), so this also checks
+        # that the planned schedule is that baseline, not a fresh run.
+        adapter = LogosScheduleAdapter({"RF-22": NPP_OUTAGE}, priority_rule=rule)
         sched = adapter.planned_schedule("RF-22", "working")
         resp = adapter.assess_insertion(_request())
-        assert sched["finish_hours"] == pytest.approx(resp["baseline_finish_hours"]) == 319.0
+        assert sched["finish_hours"] == pytest.approx(resp["baseline_finish_hours"])
+        if finish is not None:
+            assert sched["finish_hours"] == finish
         starts = TestEarliestStart._starts(adapter)
         assert {"START", "END", "T01", "T11"} <= set(sched["tasks"])
         for task_id, times in sched["tasks"].items():
@@ -447,6 +480,69 @@ class TestPlannedSchedule:
         with pytest.raises(KeyError):
             adapter.planned_schedule("NOPE")
 
+    def test_grpw_baseline_differs_from_a_plain_run(self):
+        # Guards the test above: if the two schedules were the same it could
+        # not tell them apart.
+        adapter = LogosScheduleAdapter({"RF-22": NPP_OUTAGE}, priority_rule="grpw")
+        sched = adapter.planned_schedule("RF-22")
+        plain = adapter._plan_pert("RF-22", "working").clone_for_analysis()
+        plain.calculateScheduleWithResources(adapter.sgs, priority_rule="grpw")
+        t0 = plain.startTime
+        differ = [n for n, a in plain.task_to_activity.items()
+                  if abs((a.startTime - t0).total_seconds() / 3600.0
+                         - sched["tasks"][n]["start_hours"]) > 1e-6]
+        assert differ
+
+
+def test_a_start_the_calendar_cannot_hold_is_an_error():
+    # A plan without availability periods has no horizon; the date limit
+    # still gives a ValueError, not an OverflowError.
+    from datetime import datetime
+    from types import SimpleNamespace
+    from CPM.dackar_adapter import _check_within_horizon
+    plan = SimpleNamespace(startTime=datetime(2025, 4, 7), crew_pool=None,
+                           equipment_pool=None, location_pool=None)
+    _check_within_horizon(plan, 1e5)
+    with pytest.raises(ValueError, match="latest date"):
+        _check_within_horizon(plan, 1e9)
+
+
+class TestPlanVersions:
+    """Unknown versions raise; a baseline served from the working plan is said."""
+
+    @pytest.mark.parametrize("call", ["load", "planned_schedule", "assess_insertion"])
+    def test_an_unknown_version_raises(self, adapter, call):
+        with pytest.raises(ValueError, match="version 'nope'"):
+            if call == "load":
+                adapter.load("RF-22", "nope")
+            elif call == "planned_schedule":
+                adapter.planned_schedule("RF-22", "nope")
+            else:
+                adapter.assess_insertion({**_no_samples(), "schedule_version": "nope"})
+
+    def test_an_explicit_version_key_is_served(self):
+        ad = LogosScheduleAdapter({("RF-22", "nope"): NPP_OUTAGE})
+        assert ad.planned_schedule("RF-22", "nope")["finish_hours"] == pytest.approx(319.0)
+
+    def test_a_baseline_fallback_is_logged_by_planned_schedule(self, adapter, caplog):
+        with caplog.at_level("WARNING", logger="CPM.dackar_adapter"):
+            adapter.planned_schedule("RF-22", "baseline")
+        assert any("'baseline'" in r.getMessage() for r in caplog.records)
+
+    def test_dackars_baseline_fallback_reaches_later_responses(self):
+        # Stage E loads 'baseline' with load(), then asks for the 'working'
+        # version: the response says the baseline was the working plan.
+        ad = LogosScheduleAdapter({"RF-22": NPP_OUTAGE})
+        fresh = ad.assess_insertion(_no_samples())
+        assert not any("No 'baseline' plan" in n for n in fresh["notes"])
+        ad.load("RF-22", "baseline")
+        resp = ad.assess_insertion(_no_samples())
+        assert any("No 'baseline' plan is configured for 'RF-22'" in n for n in resp["notes"])
+        keyed = LogosScheduleAdapter({("RF-22", "baseline"): NPP_OUTAGE, "RF-22": NPP_OUTAGE})
+        keyed.load("RF-22", "baseline")
+        assert not any("No 'baseline' plan" in n
+                       for n in keyed.assess_insertion(_no_samples())["notes"])
+
 
 class TestContractVersionAndShifts:
 
@@ -460,17 +556,39 @@ class TestContractVersionAndShifts:
         resp = adapter.assess_insertion(_request(contract_version="2.0"))
         assert any("contract version 2.0" in n for n in resp["notes"])
 
-    def test_a_version_that_is_not_text_raises(self, adapter):
+    @pytest.mark.parametrize("value", [1.1, 2, ["1"], "", "v1", "1", "1.2.3", "1.x", " 1.2"])
+    def test_a_malformed_version_raises(self, adapter, value):
         with pytest.raises(ValueError, match="contract_version"):
-            adapter.assess_insertion(_request(contract_version=1.1))
+            adapter.assess_insertion(_request(contract_version=value))
 
-    def test_a_short_working_day_is_noted(self, plan_json):
+    def test_a_short_working_day_is_reported_not_noted(self, plan_json):
+        # DACKAR's Stage E notes it (it compares its two baselines), so the
+        # adapter only reports the day.
         plan = copy.deepcopy(plan_json)
         plan["outage"]["working_hours_per_day"] = 12
         resp = LogosScheduleAdapter({"RF-22": plan}).assess_insertion(
             _request(emergent_task={"duration_distribution": None}))
         assert resp["working_hours_per_day"] == 12
-        assert any("works 12 h a day" in n for n in resp["notes"])
+        assert not any("h a day" in n for n in resp["notes"])
+
+    @pytest.mark.parametrize("calendar,noted", [
+        ({"hours_per_day": 8, "hours_per_week": 40, "conversion": "continuous"}, "4.2 times"),
+        ({"hours_per_day": 10, "conversion": "continuous"}, "2.4 times"),
+        ({"hours_per_day": 8, "hours_per_week": 40, "conversion": "elapsed"}, None),
+        ({"hours_per_day": 24, "hours_per_week": 168, "conversion": "continuous"}, None),
+        (None, None),
+    ])
+    def test_a_source_calendar_kept_as_working_hours_is_noted(self, plan_json, calendar, noted):
+        plan = copy.deepcopy(plan_json)
+        if calendar is not None:
+            plan["outage"]["source_calendar"] = {"name": "Day shift", **calendar}
+        resp = LogosScheduleAdapter({"RF-22": plan}).assess_insertion(
+            _request(emergent_task={"duration_distribution": None}))
+        found = [n for n in resp["notes"] if "converted from a schedule" in n]
+        if noted:
+            assert len(found) == 1 and noted in found[0]
+        else:
+            assert not found
 
 
 class TestPlansThatCannotFinish:
@@ -617,10 +735,13 @@ class TestPlanOfRecordOrder:
                                               ("T09", "T10"), ("T30", "T11")])
     def test_a_job_that_takes_nothing_leaves_the_plan(self, adapter, after, before):
         resp = adapter.assess_insertion(_request(
-            emergent_task={"duration_distribution": None, "planned_duration_hours": 0.0,
+            emergent_task={"duration_distribution": None, "planned_duration_hours": 0.001,
                            "required_resources": []},
             insertion={"after_task_id": after, "before_task_id": before}))
-        assert resp["planned_finish_hours"] == pytest.approx(resp["baseline_finish_hours"])
+        # 0.001 h (a duration must be positive) moves the finish by that much
+        # at most.
+        assert resp["planned_finish_hours"] == pytest.approx(resp["baseline_finish_hours"],
+                                                             abs=0.0015)
 
     def test_inserted_job_cannot_reshuffle_the_plan(self, adapter):
         # Regression: re-ranking every task after inserting this job (22.5 h,

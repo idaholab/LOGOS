@@ -51,10 +51,13 @@ Wiring it in
 ``plans`` maps an outage to its plan: a path to an outage JSON file, the JSON
 as a dict, or an ``OutageData``. A key ``(outage_id, version)`` gives a
 separate plan for one schedule version and wins over a key ``outage_id``.
-With only an ``outage_id`` key, every version gets the same plan, so a
-``'baseline'`` request compares the plan with itself; the adapter logs a
-warning and adds a note to the response. ``plans`` can also be a callable
-``(outage_id, version) -> source``, which is called on every request.
+With only an ``outage_id`` key, the plan serves the ``'working'`` and
+``'baseline'`` versions, and any other version raises ``ValueError``. A
+``'baseline'`` served this way is the working plan, so DACKAR's baseline
+compares the plan with itself: the adapter logs a warning when it is loaded,
+and every later response for that outage carries a note saying so.
+``plans`` can also be a callable ``(outage_id, version) -> source``, which is
+called on every request.
 
 A plan from a path or dict is rebuilt when its file or content changes, so an
 updated working schedule is picked up on the next call. The other options are
@@ -65,14 +68,17 @@ number of worker processes, and extra discipline-to-skill aliases.
 What a request returns
 ^^^^^^^^^^^^^^^^^^^^^^
 
-The request names the outage, the job (its id, planned duration, optional
-duration distribution, crews and location) and where it goes: after
+The request names the outage, the job (its id, planned duration above 0,
+optional duration distribution, crews and location) and where it goes: after
 ``after_task_id`` and before ``before_task_id``, with an optional permit or
 approval lead time. A missing ``before_task_id`` puts the job before END, and
 a missing ``after_task_id`` after START. An optional ``earliest_start_hours``
 (DACKAR sends the job's actual start, or else its detection time) holds the job
-until then; a lead time runs from it. All times are hours from the outage
-start.
+until then; a lead time runs from it. It is noted only when it is later than
+the job's predecessor allows, and it must lie within the plan's horizon, the
+end of its last crew, equipment or location availability period. All times
+are hours from the outage start. ``contract_version``, when given, must read
+``<major>.<minor>``.
 
 .. list-table::
    :header-rows: 1
@@ -103,21 +109,26 @@ start.
      - The plan's working day. Under 24 h, LOGOS allows work only in that
        shift each day while durations count elapsed hours, so the finishes
        are not comparable with an unconstrained critical path that ignores the
-       shift; the response then carries a note.
+       shift. DACKAR's Stage E notes this; the adapter only reports the day.
    * - ``notes``
      - Plain-language notes: crews or locations not in the plan, a crew larger
        than the plan ever has, a job held until its earliest start, samples
        that could not finish, a plan that finishes earlier with the job (a
-       priority-rule effect).
+       priority-rule effect), a baseline served from the working plan, and a
+       plan converted from P6 that kept a shorter calendar's working hours
+       (``outage.source_calendar`` with conversion ``'continuous'``), whose
+       finishes then come out shorter than P6's.
 
 Every number in the response is finite or ``null``. The adapter raises
-``ValueError`` for a malformed request, an insertion after END, before START or
+``ValueError`` for a malformed request, a version that is not configured, an
+earliest start past the plan's horizon, an insertion after END, before START or
 that makes a loop, and for a plan that cannot finish even without the job.
 DACKAR's Stage E then falls back to its critical-path calculation with a note.
 
 Only the job's duration is uncertain in this calculation. The rest of the plan
-keeps its planned durations and the order of the plan of record, so the result
-isolates the effect of the job.
+keeps its planned durations and, with ``priority_policy='baseline'`` (the
+default), the order of the plan of record, so the result isolates the effect
+of the job. With ``'per_sample'`` every sample re-ranks the tasks with the rule.
 
 Keeping the two sides in step
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

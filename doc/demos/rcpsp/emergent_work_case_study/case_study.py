@@ -89,6 +89,18 @@ SWEEP_CREW = [{"skill_type": "MECHANIC", "crew_count": 2}]
 # ---------------------------------------------------------------------------
 
 def _dackar_root() -> Path:
+    """The DACKAR checkout to use: ``DACKAR_ROOT``, else ``../DACKAR``.
+
+    Returns
+    -------
+    Path
+        The checkout's root (it has ``src/dackar``).
+
+    Raises
+    ------
+    SystemExit
+        If there is no DACKAR checkout there.
+    """
     root = Path(os.environ.get("DACKAR_ROOT", LOGOS_ROOT.parent / "DACKAR")).resolve()
     if not (root / "src" / "dackar").is_dir():
         raise SystemExit(f"DACKAR not found at {root}; set DACKAR_ROOT to a DACKAR checkout")
@@ -131,6 +143,15 @@ class _InsertAfter:
     """Precomputed insertion point for Stage E (``schedule_context``)."""
 
     def __init__(self, emergent_task_id: str, after: str, before: Optional[str]):
+        """Insert ``emergent_task_id`` after ``after`` and before ``before``.
+
+        Parameters
+        ----------
+        emergent_task_id : str
+            The job's id in Stage E.
+        after, before : str or None
+            The insertion task pair; ``before`` None means END.
+        """
         self.after_task_id = after
         self.insertion_on_cp = None
         self._ip = {"emergent_task_id": emergent_task_id, "after_task_id": after,
@@ -138,6 +159,13 @@ class _InsertAfter:
                     "proposed_start": None, "proposed_finish": None}
 
     def to_insertion_point(self) -> JsonDict:
+        """The insertion point in Stage E's form.
+
+        Returns
+        -------
+        dict
+            A copy, with no proposed start or finish.
+        """
         return dict(self._ip)
 
 
@@ -441,7 +469,7 @@ def plot(results: JsonDict, path: Path) -> None:
             ax1.scatter([p90], [y], marker="|", s=90, color=color, lw=2, zorder=2)
             ax1.scatter([p50], [y], s=48, color=color, edgecolor=surface, lw=2, zorder=3,
                         label=labels[key] if i == 0 else None)
-            text = f"{p50:g} h" if p90 == p50 else f"{p50:g} h → {p90:g} h"
+            text = f"{p50:g} h" if p90 == p50 else f"{p50:g} to {p90:g} h"
             ax1.text(p90 + xmax * 0.02, y, f"{text} · {m['decision']}", va="center",
                      fontsize=8.5, color=ink)
     ax1.set_yticks(range(len(sc)), [SCENARIO_NAMES.get(r["scenario"], r["scenario"]) for r in sc])

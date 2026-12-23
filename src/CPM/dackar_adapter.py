@@ -31,9 +31,18 @@ DACKAR's ``dackar.outage.schedule_engine`` module.
    ``src/dackar/outage/schedule_engine.py`` (module docstring and
    ``RESPONSE_REQUIRED_KEYS``) defines the request and response; DACKAR's
    tests use a fake engine.  ``tests/unit_tests/CPM/test_dackar_adapter.py``
-   checks this implementation against a copy of the required keys, and its
-   end-to-end tests run DACKAR's Stage E through this adapter when DACKAR is
-   installed (they are skipped otherwise).  Change both repositories together.
+   checks this implementation against a copy of the required keys; when
+   DACKAR is importable its ``TestDackarContract`` also runs DACKAR's own
+   ``validate_response`` and ``validate_planned_schedule`` on the adapter's
+   output, and its end-to-end tests run DACKAR's Stage E through this adapter
+   (they are skipped otherwise).  The ``dackar-integration`` CI workflow runs
+   them against a pinned DACKAR commit.  Change both repositories together.
+
+Plan versions: a mapping keyed only by ``outage_id`` serves ``'working'``
+and ``'baseline'`` (see :data:`KNOWN_VERSIONS`); the baseline is then the
+working plan, which is logged and noted in later responses.  Any other
+version must be keyed explicitly, by ``(outage_id, version)``, or it raises
+``ValueError``.
 
 Plans are validated against ``outage_schema.json`` when loaded from a path or
 a dict, and the scheduling network built from a plan is reused only while its
@@ -75,6 +84,8 @@ import json
 import logging
 import math
 import os
+import re
+from datetime import timedelta
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple, Union
 
@@ -96,6 +107,13 @@ CONTRACT_VERSION = '1.2'
 (``dackar.outage.schedule_engine.CONTRACT_VERSION``).  1.1 adds the optional
 ``insertion.earliest_start_hours`` and ``contract_version``; 1.2 adds the
 optional :meth:`LogosScheduleAdapter.planned_schedule`."""
+
+_CONTRACT_VERSION_FORM = re.compile(r'^[0-9]+\.[0-9]+$')
+"""A ``contract_version`` is ``<major>.<minor>``, for example ``"1.2"``."""
+
+KNOWN_VERSIONS = ('working', 'baseline')
+"""Versions an outage-only mapping serves; others need an explicit
+``(outage_id, version)`` key."""
 
 DEFAULT_SKILL_ALIASES: Dict[str, str] = {
     'MECH': 'MECHANIC',
@@ -204,6 +222,99 @@ def _plan_order_priorities(starts: Mapping[str, Optional[float]],
     return {key[3]: 1.0 - rank / n for rank, key in enumerate(keys)}
 
 
+def _plan_horizon_hours(plan: Pert) -> Optional[float]:
+    """End of the plan's last availability period, in hours from its start.
+
+    Parameters
+    ----------
+    plan : Pert
+        The plan.
+
+    Returns
+    -------
+    float or None
+        The latest ``end_date`` over every crew, equipment and location
+        availability period; None when the plan has no periods or no start.
+    """
+    t0 = getattr(plan, 'startTime', None)
+    if t0 is None:
+        return None
+    ends = []
+    for pool_attr, ids, items in (('crew_pool', 'get_all_skills', 'resources'),
+                                  ('equipment_pool', 'get_all_equipment_ids', 'equipment'),
+                                  ('location_pool', 'get_all_location_ids', 'locations')):
+        pool = getattr(plan, pool_attr, None)
+        if not pool:
+            continue
+        for key in getattr(pool, ids)():
+            ends.extend(p['end_date'] for p in getattr(pool, items)[key].get_all_periods())
+    return (max(ends) - t0).total_seconds() / 3600.0 if ends else None
+
+
+def _check_within_horizon(plan: Pert, earliest: float) -> None:
+    """Refuse an earliest start the plan cannot represent.
+
+    Parameters
+    ----------
+    plan : Pert
+        The plan.
+    earliest : float
+        ``insertion.earliest_start_hours``.
+
+    Raises
+    ------
+    ValueError
+        If it is past the end of the plan's last availability period (no crew,
+        equipment or location exists then), or past the latest date the
+        calendar can hold.
+    """
+    horizon = _plan_horizon_hours(plan)
+    if horizon is not None and earliest > horizon + FINISH_TOLERANCE_HOURS:
+        raise ValueError(f"request.insertion.earliest_start_hours {earliest:g} is past the plan's "
+                         f"horizon ({horizon:g} h, the end of its last availability period)")
+    t0 = getattr(plan, 'startTime', None)
+    if t0 is not None:
+        try:
+            t0 + timedelta(hours=earliest)
+        except OverflowError:
+            raise ValueError(f"request.insertion.earliest_start_hours {earliest:g} is past the "
+                             "latest date the plan's calendar can hold") from None
+
+
+def _source_calendar_note(plan: Pert) -> Optional[str]:
+    """A note when the plan keeps a shorter source calendar's working hours.
+
+    A plan converted from P6 with ``calendar='continuous'`` keeps P6's working
+    hours as elapsed hours, so on a calendar shorter than 24 x 7 its finishes
+    come out shorter than P6's.  The converter records the project calendar in
+    ``outage.source_calendar``.
+
+    Parameters
+    ----------
+    plan : Pert
+        The plan.
+
+    Returns
+    -------
+    str or None
+        The note, or None when the plan was stretched to elapsed time, ran on a
+        24 x 7 calendar, or records no source calendar.
+    """
+    config = getattr(getattr(plan, 'outage_data', None), 'outage_config', None) or {}
+    cal = config.get('source_calendar') or {}
+    if cal.get('conversion') != 'continuous':
+        return None
+    week, day = cal.get('hours_per_week'), cal.get('hours_per_day')
+    factor = 168.0 / week if week else (24.0 / day if day else 1.0)
+    if factor <= 1.0 + 1e-9:
+        return None
+    hours = ', '.join(f"{v:g} h a {unit}" for v, unit in ((day, 'day'), (week, 'week')) if v)
+    return (f"The plan was converted from a schedule whose calendar works {hours} without "
+            "stretching to elapsed time (calendar 'continuous'): durations are working hours, "
+            f"so its finishes can be up to {factor:.3g} times shorter than in the source "
+            "schedule.")
+
+
 class LogosScheduleAdapter:
     """
     LOGOS implementation of the schedule dependencies of DACKAR's Stage E.
@@ -251,17 +362,20 @@ class LogosScheduleAdapter:
                               **{k.upper(): v for k, v in (skill_aliases or {}).items()}}
         self.validate = validate
         self._pert_cache: Dict[Tuple[str, str], Tuple[tuple, Pert]] = {}
+        # Outages whose 'baseline' was served from the working plan by load().
+        self._baseline_fallbacks: set = set()
 
     # ── Stage E: schedule_loader ──────────────────────────────────────────
 
     def load(self, outage_id: str, version: str = 'working') -> OutageData:
         """Return the plan for ``outage_id`` at ``version``.
 
-        A mapping keyed only by ``outage_id`` serves every version, so for
-        ``version='baseline'`` (DACKAR's default baseline) it returns the
-        working plan and DACKAR then compares the plan with itself; this is
-        logged.  Key the mapping by ``(outage_id, 'baseline')`` to give a
-        separate baseline.
+        A mapping keyed only by ``outage_id`` serves ``'working'`` and
+        ``'baseline'``, so for ``version='baseline'`` (DACKAR's default
+        baseline) it returns the working plan and DACKAR then compares the
+        plan with itself; this is logged, and later responses for the outage
+        carry a note.  Key the mapping by ``(outage_id, 'baseline')`` to give
+        a separate baseline.  Any other version needs its own key.
 
         Parameters
         ----------
@@ -280,12 +394,15 @@ class LogosScheduleAdapter:
         KeyError
             If no plan is configured for the outage.
         ValueError
-            If the plan fails schema validation.
+            If the version is not configured (see :data:`KNOWN_VERSIONS`), or
+            the plan fails schema validation.
         """
+        source = self._source(outage_id, version)
         if self._outage_only_source(outage_id, version):
             logger.warning("no plan configured for version %r of %r; the outage's plan is used",
                            version, outage_id)
-        return self._load_source(outage_id, version, self._source(outage_id, version))
+            self._baseline_fallbacks.add(outage_id)
+        return self._load_source(outage_id, version, source)
 
     def _outage_only_source(self, outage_id: str, version: str) -> bool:
         """True when a non-working ``version`` falls back to the outage's plan."""
@@ -293,15 +410,46 @@ class LogosScheduleAdapter:
                 and (outage_id, version) not in self._plans and outage_id in self._plans)
 
     def _callable_plans(self) -> bool:
+        """True when plans come from a callable rather than a mapping.
+
+        Returns
+        -------
+        bool
+            Whether ``plans`` was given as ``(outage_id, version) -> source``.
+        """
         return callable(self._plans) and not isinstance(self._plans, Mapping)
 
     def _source(self, outage_id: str, version: str) -> PlanSource:
-        """The configured source for ``(outage_id, version)``; ``KeyError`` if none."""
+        """The configured source for ``(outage_id, version)``.
+
+        Parameters
+        ----------
+        outage_id, version : str
+            The plan asked for.
+
+        Returns
+        -------
+        PlanSource
+            The path, dict or :class:`OutageData` configured for it.
+
+        Raises
+        ------
+        KeyError
+            If no plan is configured for the outage.
+        ValueError
+            If the outage has a plan but not for ``version``: a mapping keyed
+            only by outage serves :data:`KNOWN_VERSIONS` only.
+        """
         if self._callable_plans():
             source = self._plans(outage_id, version)
         elif (outage_id, version) in self._plans:
             source = self._plans[(outage_id, version)]
         elif outage_id in self._plans:
+            if version not in KNOWN_VERSIONS:
+                raise ValueError(
+                    f"no plan configured for version {version!r} of {outage_id!r}: an "
+                    f"outage-only plan serves {', '.join(KNOWN_VERSIONS)}; key other versions "
+                    "by (outage_id, version)")
             source = self._plans[outage_id]
         else:
             source = None
@@ -310,6 +458,26 @@ class LogosScheduleAdapter:
         return source
 
     def _load_source(self, outage_id: str, version: str, source: PlanSource) -> OutageData:
+        """Load a configured source as a fresh :class:`OutageData`.
+
+        Parameters
+        ----------
+        outage_id, version : str
+            The plan, used for its default ``version_id``.
+        source : PlanSource
+            Path, dict or :class:`OutageData`; validated against the schema
+            unless validation is off.
+
+        Returns
+        -------
+        OutageData
+            A copy, with ``outage_config['version_id']`` set when absent.
+
+        Raises
+        ------
+        ValueError
+            If the plan fails schema validation.
+        """
         data = _plan_from_source(source, validate=self.validate)
         data.outage_config.setdefault('version_id', f"{outage_id}::{version}")
         return data
@@ -365,9 +533,13 @@ class LogosScheduleAdapter:
         KeyError
             If there is no plan for the outage.
         ValueError
-            If the plan cannot finish.
+            If the version is not configured, or the plan cannot finish.
         """
-        plan = self._plan_pert(outage_id, schedule_version or 'working')
+        version = schedule_version or 'working'
+        plan = self._plan_pert(outage_id, version)
+        if self._outage_only_source(outage_id, version):
+            logger.warning("no plan configured for version %r of %r; the planned schedule is "
+                           "the outage's plan", version, outage_id)
         baseline, finish = self._schedule_baseline(plan, outage_id)
         t0 = baseline.startTime
         tasks: Dict[str, Dict[str, float]] = {}
@@ -404,20 +576,25 @@ class LogosScheduleAdapter:
                                 "earliest_start_hours": 30.0},  # optional
                   "n_samples": 1000,
                   "seed": 42,
-                  "contract_version": "1.1"                # optional
+                  "contract_version": "1.2"                # optional
                 }
 
-            ``planned_duration_hours`` is the job's duration used for the
-            planned schedule and when no distribution is given; DACKAR sends
-            Stage D's P50 (or P80) estimate.  ``crew_count`` must be a
+            ``planned_duration_hours`` (above 0, as DACKAR's contract
+            requires) is the job's duration used for the planned schedule and
+            when no distribution is given; DACKAR sends Stage D's P50 (or P80)
+            estimate.  ``crew_count`` must be a
             positive whole number; skills are matched case-insensitively,
             then through :data:`DEFAULT_SKILL_ALIASES`.  Without
             ``duration_distribution`` one run at the planned duration is the
             only sample (``n_samples`` 1; ``finish_hours`` then all equal
             ``planned_finish_hours``).  ``earliest_start_hours`` (hours from
             the outage start) holds the job, or its lead-time task, until
-            then: the job starts no earlier than it plus ``lead_hours``.  A
-            request with a different major ``contract_version`` is noted.
+            then: the job starts no earlier than it plus ``lead_hours``; it is
+            noted only when it is later than the job could otherwise start,
+            and it must lie within the plan's horizon (the end of its last
+            crew, equipment or location availability period).
+            ``contract_version`` must read ``<major>.<minor>``; a different
+            major version is noted.
 
         Returns
         -------
@@ -436,9 +613,10 @@ class LogosScheduleAdapter:
         KeyError
             If the plan or an insertion task does not exist.
         ValueError
-            If the request is malformed, the insertion point is after END or
-            before START or makes a cycle, or the plan cannot finish even
-            without the job.
+            If the request is malformed, the version is not configured, the
+            earliest start is past the plan's horizon, the insertion point is
+            after END or before START or makes a cycle, or the plan cannot
+            finish even without the job.
         """
         req = self._parse_request(request)
         outage_id, version, task_id = req['outage_id'], req['version'], req['task_id']
@@ -450,21 +628,27 @@ class LogosScheduleAdapter:
         if task_id in plan.task_to_activity:
             raise ValueError(f"emergent task id {task_id!r} already exists in the plan")
 
+        if req['earliest'] is not None:
+            _check_within_horizon(plan, req['earliest'])
+
         notes: List[str] = []
         requested = req['contract_version']
         if requested is not None and requested.split('.')[0] != CONTRACT_VERSION.split('.')[0]:
             notes.append(f"The request uses contract version {requested}; this adapter "
                          f"implements {CONTRACT_VERSION}.")
+        # A working day under 24 h is reported in ``working_hours_per_day``;
+        # DACKAR's Stage E notes it, comparing its two baselines.
         day = float(getattr(plan, 'working_hours_per_day', 24) or 24)
-        if day < 24:
-            notes.append(
-                f"The plan works {day:g} h a day: LOGOS allows work only in that shift each "
-                "day, while durations still count elapsed hours. Finishes are hours from the "
-                "outage start, and an unconstrained critical path that ignores the shift is "
-                "not comparable with them.")
+        calendar_note = _source_calendar_note(plan)
+        if calendar_note:
+            notes.append(calendar_note)
         if self._outage_only_source(outage_id, version):
             notes.append(f"No plan is configured for version {version!r} of {outage_id!r}; "
                          "the outage's plan was used.")
+        elif outage_id in self._baseline_fallbacks and version != 'baseline':
+            notes.append(f"No 'baseline' plan is configured for {outage_id!r}: DACKAR's baseline "
+                         "was the working plan, so its schedule variance compares the plan with "
+                         "itself.")
         resources = self._map_resources(req['task'].get('required_resources') or [], plan, notes)
         location = req['task'].get('location_id')
         locations = getattr(getattr(plan, 'location_pool', None), 'locations', None) or {}
@@ -566,8 +750,8 @@ class LogosScheduleAdapter:
             raise ValueError("request.emergent_task.task_id is required")
         planned = _finite(task.get('planned_duration_hours'),
                           "request.emergent_task.planned_duration_hours")
-        if planned < 0:
-            raise ValueError("request.emergent_task.planned_duration_hours must be >= 0")
+        if planned <= 0:
+            raise ValueError("request.emergent_task.planned_duration_hours must be > 0")
         insertion = dict(request.get('insertion') or {})
         lead = _finite(insertion.get('lead_hours') or 0.0, "request.insertion.lead_hours")
         if lead < 0:
@@ -578,8 +762,10 @@ class LogosScheduleAdapter:
             if earliest < 0:
                 raise ValueError("request.insertion.earliest_start_hours must be >= 0")
         version_req = request.get('contract_version')
-        if version_req is not None and not isinstance(version_req, str):
-            raise ValueError(f"request.contract_version must be a string, got {version_req!r}")
+        if version_req is not None and (not isinstance(version_req, str)
+                                        or not _CONTRACT_VERSION_FORM.match(version_req)):
+            raise ValueError("request.contract_version must be a string '<major>.<minor>', "
+                             f"got {version_req!r}")
         n_samples = request.get('n_samples')
         if n_samples is None:
             n_samples = DEFAULT_N_SAMPLES
@@ -667,17 +853,19 @@ class LogosScheduleAdapter:
             raise ValueError(f"inserting {task_id!r} after {after_id!r} and before "
                              f"{before_id!r} makes a cycle: {before_id!r} already leads to "
                              f"{after_id!r}") from exc
-        if release is not None:
+        plan_starts = _start_hours(baseline)
+        ready = 0.0
+        if after_id is not None:
+            after_start = plan_starts.get(after_id)
+            ready = (math.inf if after_start is None
+                     else after_start + float(plan.task_to_activity[after_id].duration))
+        if release is not None and release > ready + FINISH_TOLERANCE_HOURS:
+            # Only when it binds: later than the job could start after its
+            # predecessor in the plan without it.
             notes.append(f"The job cannot start before {release:g} h (its detection or "
-                         "actual start): it is held until then"
-                         + (", and its lead time runs from then." if lead > 0 else "."))
+                         "actual start), later than its predecessor allows: it is held until "
+                         "then" + (", and its lead time runs from then." if lead > 0 else "."))
         if self._fix_order:
-            plan_starts = _start_hours(baseline)
-            ready = 0.0
-            if after_id is not None:
-                after_start = plan_starts.get(after_id)
-                ready = (math.inf if after_start is None
-                         else after_start + float(plan.task_to_activity[after_id].duration))
             if release is not None:
                 ready = max(ready, release)
             joined = {}
