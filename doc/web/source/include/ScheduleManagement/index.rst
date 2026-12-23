@@ -41,4 +41,5 @@ heuristic optimization algorithms will follow in a later subsection.
 
    rcpsp_overview
    pert
+   dackar_adapter
    priority_rules

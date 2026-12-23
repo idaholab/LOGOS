@@ -18,7 +18,7 @@ Stage G's decision changes.
 
 ## Data
 
-- **Plan:** `doc/demos/rcpsp/outage_demo/npp_outage.json` (68 activities, 4 crafts, dose
+- **Plan:** `doc/demos/rcpsp/outage_demo/npp_outage.json` (66 activities plus START and END, 4 crafts, dose
   budget, system states).
 - **Emergent work:** DACKAR's synthetic *Millbrook Unit 2* case
   (`examples/outage/millbrook_u2`). Its RF-22 outage is this plan, and its records
@@ -85,7 +85,10 @@ The run is seeded, so it reproduces exactly.
 ## Running it
 
 It needs a DACKAR checkout with the Stage E schedule-engine interface (DACKAR
-branch `mandd/stage-e-engine` or later). By default the script looks for
+commit `d739af3d` or later). The script also calls three private helpers, so a
+change to them can break it without breaking either package's tests:
+LOGOS's `CPM.monte_carlo._baseline_priorities`, and the Millbrook Unit 2
+example's `_ground_truth` and `_activity`. By default the script looks for
 `../DACKAR` next to this LOGOS checkout; set `DACKAR_ROOT` to point elsewhere.
 
 ```bash

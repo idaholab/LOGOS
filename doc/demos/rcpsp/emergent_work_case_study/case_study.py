@@ -142,6 +142,7 @@ class _InsertAfter:
 
 
 def _first_successor(adapter: LogosScheduleAdapter, task_id: str) -> Optional[str]:
+    """The first successor of ``task_id`` in the RF-22 plan, or None for END."""
     pert = adapter.build(adapter.load(OUTAGE_ID))
     act = pert.task_to_activity[task_id]
     succ = pert.forwardDict.get(act) or []
@@ -153,6 +154,7 @@ def _first_successor(adapter: LogosScheduleAdapter, task_id: str) -> Optional[st
 # ---------------------------------------------------------------------------
 
 def _stage_e(dackar, adapter, engine: bool, n_samples: int):
+    """DACKAR's Stage E on the RF-22 plan, with the adapter as engine or without one."""
     _, Assessor, Config, _, _ = dackar
     cfg = Config(monte_carlo_runs=n_samples, random_seed=SEED, baseline_schedule_version="")
     return Assessor(cfg, schedule_loader=adapter.load, schedule_graph_builder=adapter,
@@ -160,6 +162,11 @@ def _stage_e(dackar, adapter, engine: bool, n_samples: int):
 
 
 def run_scenario(dackar, adapter, name: str, n_samples: int) -> JsonDict:
+    """One Millbrook Unit 2 scenario through Stages A-G, critical path vs crews.
+
+    Stages A-D come from the example; Stage E runs twice (without and with
+    the adapter), and Stages F and G run on each result.
+    """
     u2, _, _, OptionGen, Synth = dackar
     with _quiet():
         base = u2.run_scenario(name)  # Stages A-D (and the example's own E-G)
@@ -211,6 +218,7 @@ def run_scenario(dackar, adapter, name: str, n_samples: int) -> JsonDict:
 # ---------------------------------------------------------------------------
 
 def replay_recorded(dackar, adapter) -> List[JsonDict]:
+    """Stage E for each emergent job recorded in RF-22, at its recorded duration."""
     u2 = dackar[0]
     rows = []
     cpm_pert = adapter.build(adapter.load(OUTAGE_ID))
@@ -248,6 +256,7 @@ def replay_recorded(dackar, adapter) -> List[JsonDict]:
 # ---------------------------------------------------------------------------
 
 def _static_rules() -> List[str]:
+    """Names of the priority rules whose values depend only on the plan."""
     out = []
     for name in priority_rules.PRIORITY_RULE_NAMES:
         spec = priority_rules.get_rule(name)
@@ -279,6 +288,7 @@ def choose_rule(adapter: LogosScheduleAdapter) -> JsonDict:
 # ---------------------------------------------------------------------------
 
 def sweep(adapter: LogosScheduleAdapter) -> JsonDict:
+    """Insert a 12 h, 2-mechanic job after every activity; delay on float vs with crews."""
     plan = adapter.build(adapter.load(OUTAGE_ID))
     cpm_base = plan.getProjectDuration()
     rows = []
@@ -320,12 +330,14 @@ def sweep(adapter: LogosScheduleAdapter) -> JsonDict:
 # ---------------------------------------------------------------------------
 
 def _h(x) -> str:
+    """Hours for a table cell: a dash for None or infinity."""
     if x is None or (isinstance(x, float) and not math.isfinite(x)):
         return "—"
     return f"{x:g}"
 
 
 def to_markdown(results: JsonDict) -> str:
+    """The tables of ``results.md``."""
     sc, rp, sw, pr = (results["scenarios"], results["recorded_jobs"], results["sweep"],
                       results["plan_of_record"])
     others = [r for r in pr["rules_at_best"] if r != pr["rule"]]
@@ -339,8 +351,8 @@ def to_markdown(results: JsonDict) -> str:
         "",
         f"- Unconstrained (CPM) finish: **{_h(results['cpm_baseline_hours'])} h**.",
         f"- Resource-constrained finish, plan of record: **{_h(pr['finish_hours'])} h**, with "
-        f"priority rule `{pr['rule'] or 'default'}`, the shortest of {pr['rules_tried']} static "
-        "rules tried" + (f" (tied with {', '.join(f'`{r}`' for r in others)})" if others else "")
+        f"priority rule `{pr['rule'] or 'default'}`, the shortest of {pr['rules_tried'] - 1} static "
+        "rules and the default" + (f" (tied with {', '.join(f'`{r}`' for r in others)})" if others else "")
         + ".",
         f"- With the scheduler's default rule the same plan finishes at "
         f"**{_h(pr['default_finish_hours'])} h**: the sequence matters as much as the crews.",
@@ -484,6 +496,7 @@ def plot(results: JsonDict, path: Path) -> None:
 
 
 def run(n_samples: int = 1000, out: Optional[Path] = None, figure: bool = True) -> JsonDict:
+    """Run every part; write ``results.json``, ``results.md`` and the figure to ``out``."""
     dackar = import_dackar()
     with _quiet():
         plan_of_record = choose_rule(LogosScheduleAdapter({OUTAGE_ID: str(PLAN_FILE)}))
@@ -520,6 +533,7 @@ def run(n_samples: int = 1000, out: Optional[Path] = None, figure: bool = True) 
 
 
 def main(argv=None) -> int:
+    """Command-line entry point (``--samples``, ``--out``, ``--no-figure``)."""
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--samples", type=int, default=1000)
     ap.add_argument("--out", type=Path, default=HERE)

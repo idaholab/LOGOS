@@ -154,7 +154,7 @@ class TestAssessInsertion:
         assert set(RESPONSE_REQUIRED_KEYS) <= set(resp)
         assert resp["engine"] == ENGINE_NAME and resp["method"] == METHOD
         assert set(resp["finish_hours"]) == {"p50", "p80", "p90"}
-        json.dumps(resp)  # JSON-ready
+        json.dumps(resp, allow_nan=False)  # JSON-ready, no NaN or inf
 
     def test_resource_constrained_baseline_exceeds_cpm(self, adapter):
         resp = adapter.assess_insertion(_request())
@@ -171,9 +171,14 @@ class TestAssessInsertion:
         assert resp["probability_of_meeting_baseline"] == pytest.approx(0.0)
 
     def test_seed_reproduces(self, adapter):
-        a = adapter.assess_insertion(_request())
-        b = LogosScheduleAdapter({"RF-22": NPP_OUTAGE}).assess_insertion(_request())
+        # A continuous distribution, so a different seed visibly changes the result.
+        lognormal = {"emergent_task": {"duration_distribution": {
+            "type": "lognormal", "median": 20.0, "sigma": 0.5}}}
+        a = adapter.assess_insertion(_request(**lognormal))
+        b = LogosScheduleAdapter({"RF-22": NPP_OUTAGE}).assess_insertion(_request(**lognormal))
+        c = adapter.assess_insertion(_request(seed=6, **lognormal))
         assert a["finish_hours"] == b["finish_hours"] and a["seed"] == b["seed"] == 5
+        assert c["finish_hours"] != a["finish_hours"] and c["seed"] == 6
 
     def test_lead_time_is_a_task_ahead_of_the_job(self, adapter):
         no_lead = adapter.assess_insertion(_request())
@@ -237,6 +242,43 @@ class TestAssessInsertion:
         assert any("'NOWHERE' is not in the plan" in n for n in resp["notes"])
         assert resp["finish_hours"]["p50"] is not None
 
+    def test_skills_match_whatever_the_case(self, adapter):
+        # "mechanic" is the plan's MECHANIC, which no alias covers.
+        lower = adapter.assess_insertion(_request(emergent_task={
+            "duration_distribution": None,
+            "required_resources": [{"skill_type": "mechanic", "crew_count": 2}]}))
+        upper = adapter.assess_insertion(_request(emergent_task={"duration_distribution": None}))
+        assert lower["planned_finish_hours"] == upper["planned_finish_hours"]
+        assert not any("not used by the plan" in n for n in lower["notes"])
+
+    def test_a_whole_float_crew_count_is_accepted(self, adapter):
+        resp = adapter.assess_insertion(_request(emergent_task={
+            "duration_distribution": None,
+            "required_resources": [{"skill_type": "MECH", "crew_count": 2.0}]}))
+        assert resp["planned_finish_hours"] is not None
+
+    def test_a_bad_priority_policy_is_rejected_at_once(self):
+        with pytest.raises(ValueError, match="priority_policy"):
+            LogosScheduleAdapter({"RF-22": NPP_OUTAGE}, priority_policy="nope")
+
+    def test_an_outage_only_plan_is_noted_for_other_versions(self, caplog):
+        ad = LogosScheduleAdapter({"RF-22": NPP_OUTAGE})
+        with caplog.at_level("WARNING", logger="CPM.dackar_adapter"):
+            ad.load("RF-22", "baseline")  # what DACKAR's Stage E calls for the baseline
+        assert any("'baseline'" in r.getMessage() for r in caplog.records)
+        resp = ad.assess_insertion(_request(schedule_version="baseline",
+                                            emergent_task={"duration_distribution": None}))
+        assert any("version 'baseline'" in n for n in resp["notes"])
+        # A plan keyed by (outage, version) is not noted.
+        keyed = LogosScheduleAdapter({("RF-22", "baseline"): NPP_OUTAGE, "RF-22": NPP_OUTAGE})
+        with caplog.at_level("WARNING", logger="CPM.dackar_adapter"):
+            caplog.clear()
+            keyed.load("RF-22", "baseline")
+        assert not caplog.records
+        # The default version needs no note.
+        resp = ad.assess_insertion(_request(emergent_task={"duration_distribution": None}))
+        assert not any("No plan is configured" in n for n in resp["notes"])
+
     def test_custom_alias(self):
         ad = LogosScheduleAdapter({"RF-22": NPP_OUTAGE}, skill_aliases={"pipefitter": "WELDER"})
         resp = ad.assess_insertion(_request(emergent_task={
@@ -282,6 +324,18 @@ class TestAssessInsertion:
         ({"n_samples": True}, ValueError, "n_samples"),
         ({"n_samples": 2.5}, ValueError, "n_samples"),
         ({"emergent_task": {"duration_distribution": {"type": "beta"}}}, ValueError, "beta"),
+        ({"emergent_task": {"planned_duration_hours": float("nan")}}, ValueError, "finite"),
+        ({"emergent_task": {"planned_duration_hours": float("inf")}}, ValueError, "finite"),
+        ({"emergent_task": {"planned_duration_hours": "20"}}, ValueError, "number"),
+        ({"emergent_task": {"planned_duration_hours": True}}, ValueError, "number"),
+        ({"insertion": {"lead_hours": float("nan")}}, ValueError, "finite"),
+        ({"insertion": {"lead_hours": float("inf")}}, ValueError, "finite"),
+        ({"emergent_task": {"required_resources": [{"skill_type": "MECH", "crew_count": 0}]}},
+         ValueError, "crew_count"),
+        ({"emergent_task": {"required_resources": [{"skill_type": "MECH", "crew_count": -3}]}},
+         ValueError, "crew_count"),
+        ({"emergent_task": {"required_resources": [{"skill_type": "MECH", "crew_count": 2.7}]}},
+         ValueError, "crew_count"),
     ])
     def test_malformed_requests_raise(self, adapter, over, err, match):
         with pytest.raises(err, match=match):
@@ -289,6 +343,24 @@ class TestAssessInsertion:
 
 
 class TestPlansThatCannotFinish:
+
+    def test_some_samples_not_finishing_are_counted(self, adapter, monkeypatch):
+        import numpy as np
+        import CPM.dackar_adapter as mod
+        real = mod.run_monte_carlo
+
+        def three_never_finish(*a, **k):
+            res = real(*a, **k)
+            res.finish_hours = np.array(res.finish_hours, dtype=float)
+            res.finish_hours[:3] = np.inf
+            res.n_incomplete = 3
+            return res
+
+        monkeypatch.setattr(mod, "run_monte_carlo", three_never_finish)
+        resp = adapter.assess_insertion(_request(n_samples=10))
+        assert resp["n_samples"] == 10 and resp["n_incomplete"] == 3
+        assert any("3 of 10 samples could not finish" in n for n in resp["notes"])
+        json.dumps(resp, allow_nan=False)
 
     @pytest.mark.parametrize("dist", [None, {"type": "three_point", "low": 10.0, "mid": 20.0,
                                              "high": 40.0}])
@@ -355,6 +427,35 @@ class TestInsertionPoint:
             adapter.assess_insertion(_request(
                 insertion={"after_task_id": after, "before_task_id": before}))
 
+    def test_an_insertion_that_makes_a_loop_raises(self, adapter):
+        # T09 -> T10: inserting after T10 and before T09 closes a loop.
+        with pytest.raises(ValueError, match="loop|cycle"):
+            adapter.assess_insertion(_request(
+                emergent_task={"duration_distribution": None},
+                insertion={"after_task_id": "T10", "before_task_id": "T09"}))
+
+    @pytest.mark.parametrize("over", [
+        {},
+        {"emergent_task": {"duration_distribution": None}},
+        {"emergent_task": {"required_resources": [{"skill_type": "MECH", "crew_count": 999}]}},
+        {"emergent_task": {"duration_distribution": None,
+                           "required_resources": [{"skill_type": "MECH", "crew_count": 999}]}},
+        {"insertion": {"after_task_id": "T36", "before_task_id": "T38"}},
+        {"insertion": {"lead_hours": 6.0}},
+    ])
+    def test_every_value_is_finite_or_null(self, adapter, over):
+        resp = adapter.assess_insertion(_request(**over))
+        json.dumps(resp, allow_nan=False)
+        assert isinstance(resp["n_samples"], int) and resp["n_samples"] >= 1
+        assert isinstance(resp["n_incomplete"], int)
+        assert 0 <= resp["n_incomplete"] <= resp["n_samples"]
+        assert isinstance(resp["emergent_criticality"], float)
+        assert 0.0 <= resp["emergent_criticality"] <= 1.0
+        assert 0.0 <= resp["probability_of_meeting_baseline"] <= 1.0
+        assert resp["baseline_finish_hours"] > 0
+        for value in [resp["planned_finish_hours"], *resp["finish_hours"].values()]:
+            assert value is None or (isinstance(value, float) and value > 0)
+
 
 # ---------------------------------------------------------------------------
 # Plan of record: the baseline sequence is kept when a job is inserted
@@ -400,7 +501,7 @@ class TestPlanOfRecordOrder:
         assert resp["planned_finish_hours"] >= resp["baseline_finish_hours"]
         assert not any("finishes" in n and "earlier" in n for n in resp["notes"])
 
-    def test_no_insertion_point_gives_a_negative_delay(self, adapter):
+    def test_no_insertion_point_finishes_before_the_baseline(self, adapter):
         plan = adapter.build(adapter.load("RF-22"))
         for act in plan.forwardDict:
             if act.name in ("START", "END"):
@@ -422,12 +523,11 @@ class TestPlanOfRecordOrder:
 
     def test_an_earlier_finish_is_flagged(self, adapter, monkeypatch):
         real = Pert.calculateScheduleWithResources
-        calls = []
 
         def schedule(self, *a, **k):
             res = real(self, *a, **k)
-            calls.append(1)
-            if len(calls) == 2:  # the plan with the job: pretend it finishes earlier
+            if any(act.name == "EA::ACT-1" for act in self.forwardDict):
+                # The plan with the job: pretend it finishes earlier.
                 res = {**res, "scheduled_duration": res["scheduled_duration"] - 7.0}
             return res
 
