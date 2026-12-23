@@ -377,6 +377,8 @@ def _gap_plan(crew_periods, *, first=7.2, second=4.0, equipment_periods=None, lo
     finally:
         logging.disable(logging.NOTSET)
     start, end = next(a for a in pert.forwardDict if a.returnName() == "B").returnAbsTimes()
+    if start is None:
+        return (None, None)
     return (start - T0).total_seconds() / 3600, (end - T0).total_seconds() / 3600
 
 
@@ -429,6 +431,110 @@ class TestAvailabilityGaps:
         q = next(a for a in pert.forwardDict if a.returnName() == "Q")
         assert q.returnAbsTimes() == (T0, T0 + timedelta(hours=25))
 
+    @pytest.mark.parametrize("unrelated", [[], [22.0], [21.0, 23.0]])
+    def test_running_past_the_last_period_does_not_depend_on_unrelated_work(self, unrelated):
+        # X is there 0-20 h only and Q needs it for 25 h.  Whether or not unrelated
+        # work on crew Y ends after 20 h (splitting the snapshot into cells), Q
+        # starts at 0 h and runs on past the last period, as work may run on into a
+        # gap.  Before, Q alone ran 0-25 h and was never scheduled with the
+        # unrelated job.
+        tasks = [{"task_id": "Q", "description": "Q", "duration": 25, "successors": [],
+                  "is_hold_point": False, "required_equipment": [],
+                  "required_resources": [{"skill_type": "X", "crew_count": 1}]}]
+        tasks += [{"task_id": f"U{i}", "description": "unrelated", "duration": d, "successors": [],
+                   "is_hold_point": False, "required_equipment": [],
+                   "required_resources": [{"skill_type": "Y", "crew_count": 1}]}
+                  for i, d in enumerate(unrelated)]
+        data = {
+            "outage": {"outage_id": "L", "start_date": "2027-01-01", "target_end_date": "2027-02-01",
+                       "working_hours_per_day": 24},
+            "tasks": tasks,
+            "resources": [
+                {"skill_type": "X", "availability_periods": [
+                    {"start_date": _ts(0), "end_date": _ts(20), "available_count": 1}]},
+                {"skill_type": "Y", "availability_periods": [
+                    {"start_date": _ts(0), "end_date": _ts(700), "available_count": 3}]}],
+            "equipment": [], "locations": []}
+        pert = Pert(outage_data=OutageData.from_dict(data))
+        pert.generateInfo()
+        logging.disable(logging.CRITICAL)
+        try:
+            out = pert.calculateScheduleWithResources()
+        finally:
+            logging.disable(logging.NOTSET)
+        q = next(a for a in pert.forwardDict if a.returnName() == "Q")
+        assert q.returnAbsTimes() == (T0, T0 + timedelta(hours=25))
+        assert out["n_completed"] == len(unrelated) + 1
+
+    def test_nothing_starts_after_the_last_period(self):
+        # Ready at 13 h, after X's only period (0-12 h): never scheduled.
+        assert _gap_plan([(0, 12, 2)], first=13.0) == (None, None)
+
+    def test_the_pairwise_estimate_does_not_start_work_in_a_gap(self):
+        # Dynamic rules (drd and others) estimate E(I, J): the earliest start of I
+        # once J starts.  O holds crew X from 0 h to 12 h, running on into X's gap
+        # (10-20 h).  The scan must not start I at 12 h, inside the gap; it reaches
+        # J's finish (30 h) instead, since 20 h is not a scheduling event here.
+        def task(tid, d, skill):
+            return {"task_id": tid, "duration": d, "successors": [], "is_hold_point": False,
+                    "required_equipment": [],
+                    "required_resources": [{"skill_type": skill, "crew_count": 1}]}
+        data = {"outage": {"outage_id": "E", "start_date": "2027-01-01",
+                           "target_end_date": "2027-02-01", "working_hours_per_day": 24},
+                "tasks": [task("O", 12, "X"), task("J", 30, "Y"), task("I", 2, "X")],
+                "resources": [
+                    {"skill_type": "X", "availability_periods": [
+                        {"start_date": _ts(0), "end_date": _ts(10), "available_count": 1},
+                        {"start_date": _ts(20), "end_date": _ts(700), "available_count": 1}]},
+                    {"skill_type": "Y", "availability_periods": [
+                        {"start_date": _ts(0), "end_date": _ts(700), "available_count": 1}]}],
+                "equipment": [], "locations": []}
+        pert = Pert(outage_data=OutageData.from_dict(data))
+        pert.generateInfo()
+        acts = {a.returnName(): a for a in pert.forwardDict}
+        acts["O"].startTime, acts["O"].endTime = T0, _at(12)
+        pert.ongoing = [acts["O"]]
+        assert pert._compute_pairwise_E(acts["I"], acts["J"], T0) == _at(30)
+        # With X there throughout, I starts as soon as O hands X back.
+        pert.crew_pool.resources["X"].periods = [
+            {"start_date": T0, "end_date": _at(700), "available_count": 1}]
+        assert pert._compute_pairwise_E(acts["I"], acts["J"], T0) == _at(12)
+
+    @pytest.mark.parametrize("sgs, start", [("max_use_res_ranked", 12.0), ("first", 12.0),
+                                            ("max_use_res_shuffled", 12.0), ("look_ahead", 12.0),
+                                            ("md_knapsack", 20.0)])
+    def test_zero_duration_work_in_a_gap(self, sgs, start):
+        # Z takes no time and needs crew X, which is away from 10 h to 20 h; Z is
+        # ready at 12 h.  It holds no crew over time, so it starts at once, except
+        # under md_knapsack, which charges every candidate its crews at the instant
+        # it starts and so waits for X (documented in pert.rst).
+        data = {"outage": {"outage_id": "Z", "start_date": "2027-01-01",
+                           "target_end_date": "2027-02-01", "working_hours_per_day": 24},
+                "tasks": [
+                    {"task_id": "START", "duration": 0, "successors": ["A"], "required_resources": [],
+                     "required_equipment": [], "is_hold_point": False},
+                    {"task_id": "A", "duration": 12, "successors": ["Z"], "required_resources": [],
+                     "required_equipment": [], "is_hold_point": False},
+                    {"task_id": "Z", "duration": 0, "successors": ["END"], "is_hold_point": False,
+                     "required_resources": [{"skill_type": "X", "crew_count": 1}],
+                     "required_equipment": []},
+                    {"task_id": "END", "duration": 0, "successors": [], "required_resources": [],
+                     "required_equipment": [], "is_hold_point": False}],
+                "resources": [{"skill_type": "X", "availability_periods": [
+                    {"start_date": _ts(0), "end_date": _ts(10), "available_count": 1},
+                    {"start_date": _ts(20), "end_date": _ts(700), "available_count": 1}]}],
+                "equipment": [], "locations": []}
+        pert = Pert(outage_data=OutageData.from_dict(data))
+        pert.generateInfo()
+        random.seed(1)
+        logging.disable(logging.CRITICAL)
+        try:
+            pert.calculateScheduleWithResources(sgs)
+        finally:
+            logging.disable(logging.NOTSET)
+        z = next(a for a in pert.forwardDict if a.returnName() == "Z")
+        assert z.returnAbsTimes()[0] == _at(start)
+
     def test_a_cell_inside_a_gap_does_not_limit_running_work(self):
         data = OutageData.from_dict({
             "outage": {"outage_id": "G", "start_date": "2027-01-01", "target_end_date": "2027-02-01",
@@ -440,15 +546,18 @@ class TestAvailabilityGaps:
                 {"start_date": _ts(20), "end_date": _ts(30), "available_count": 2}]}],
             "equipment": [], "locations": []})
         pool = data.crew_pool
-        grid = [_at(h) for h in (5, 12, 15, 25, 40)]
-        # start cell | inside the gap | inside the gap | in the second period | the last point
-        assert pool.availability_on_grid("M", grid) == [3, NO_LIMIT_IN_GAP, 2, 2, 0]
+        grid = [_at(h) for h in (5, 12, 15, 25, 30, 40)]
+        # start cell | inside the gap | inside the gap | in the second period
+        # | after the last period | the last point
+        assert pool.availability_on_grid("M", grid) == [3, NO_LIMIT_IN_GAP, 2, 2, NO_LIMIT_IN_GAP, 0]
         # Work cannot start inside the gap, but work running through it is not limited.
         assert pool.get_availability_in_cell("M", _at(12), _at(15)) == 0
         assert pool.get_availability_in_cell("M", _at(12), _at(15), starts_here=False) \
             == NO_LIMIT_IN_GAP
-        # After the last period nothing is available, running or not.
-        assert pool.get_availability_in_cell("M", _at(35), _at(40), starts_here=False) == 0
+        # After the last period nothing can start, but running work is not limited.
+        assert pool.get_availability_in_cell("M", _at(35), _at(40)) == 0
+        assert pool.get_availability_in_cell("M", _at(35), _at(40), starts_here=False) \
+            == NO_LIMIT_IN_GAP
 
     def test_equipment_and_locations_follow_the_same_rule(self):
         crew = [(0, 200, 2)]
@@ -477,3 +586,15 @@ class TestAvailabilityGaps:
         pert.generateInfo()
         finish, completed, *_ = _schedule(pert, "max_use_res_ranked", None)
         assert (finish, completed) == (319.0, 68)
+
+
+def test_the_sweep_scripts_random_plans_match_these():
+    # doc/demos/rcpsp/comp_perf/sweep_schedules.py keeps a copy of _random_plan so
+    # that it runs on older checkouts; the copy must stay the same generator.
+    import importlib.util
+    path = REPO_ROOT / "doc" / "demos" / "rcpsp" / "comp_perf" / "sweep_schedules.py"
+    spec = importlib.util.spec_from_file_location("sweep_schedules", path)
+    sweep = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(sweep)
+    for seed in range(24):
+        assert sweep._random_plan(seed) == _random_plan(seed)

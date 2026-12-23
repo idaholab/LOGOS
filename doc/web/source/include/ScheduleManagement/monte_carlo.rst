@@ -93,7 +93,9 @@ The scheduler's randomized strategies (``sgs='max_use_res_shuffled'`` and the
 ``random`` priority rule) draw from Python's ``random`` module. Before the
 planned schedule and before every sample, that module is seeded from the seed
 and the sample number, so these runs are reproducible too, and the caller's
-``random`` state is restored on return.
+``random`` state is restored on return. The module is shared by the whole
+process: another thread that uses ``random`` during a run disturbs the run's
+draws, and the run disturbs that thread's, so neither is reproducible then.
 
 Task order: the priority policy
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

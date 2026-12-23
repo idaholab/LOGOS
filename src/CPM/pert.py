@@ -4205,8 +4205,8 @@ class Pert:
         # gaps).  Availability boundaries are scheduling events, so the work is
         # reconsidered when the next period begins.  Later cells are work
         # already running, which may continue into a gap: they keep the range
-        # minimum, and a cell wholly inside a gap between two periods does not
-        # limit it (``outage_data.NO_LIMIT_IN_GAP``).  Otherwise whether work
+        # minimum, and a cell wholly inside a gap between two periods, or after
+        # the last period, does not limit it (``outage_data.NO_LIMIT_IN_GAP``).  Otherwise whether work
         # may cross a gap would depend on whether unrelated activities happen
         # to end inside it, splitting the gap into cells.
         #
@@ -4244,9 +4244,12 @@ class Pert:
                 nxt = grid[i + 1] if i + 1 < len(grid) else h
                 has_cell = nxt > h
                 starts_here = i == 0           # the start rule applies at the start only
-                crew_fn = cell_fn(crew, 'get_availability_in_cell', 'get_availability_in_range', starts_here)
-                equip_fn = cell_fn(equip, 'get_availability_in_cell', 'get_availability_in_range', starts_here)
-                locs_fn = cell_fn(locs, 'get_capacity_in_cell', 'get_capacity_in_range', starts_here)
+                crew_fn = cell_fn(crew, 'get_availability_in_cell',
+                                  'get_availability_in_range', starts_here)
+                equip_fn = cell_fn(equip, 'get_availability_in_cell',
+                                   'get_availability_in_range', starts_here)
+                locs_fn = cell_fn(locs, 'get_capacity_in_cell',
+                                  'get_capacity_in_range', starts_here)
                 for skill in res_vals:
                     res_vals[skill].append(
                         crew_fn(skill, h, nxt)
@@ -4892,7 +4895,10 @@ class Pert:
             selected = []
             dose_rem: dict = {}   # PD1: tentative dose drawn this time-step
             for act in ordered:
-                if _univ_min:
+                # Zero-duration work holds no crew over time (no grid points to
+                # check), so the shortcut below must not skip it: it may start
+                # even in a gap, as with the other strategies.
+                if _univ_min and self._effective_duration(act) > 0:
                     act_univ_skills = {
                         r['skill_type'] for r in act.getRequiredResources()
                         if r['crew_count'] > 0
@@ -4928,6 +4934,10 @@ class Pert:
                 time_index,
                 value_mode='value_based' if self.priorities else 'uniform'
             )
+            # The knapsack charges every candidate its crews at this instant,
+            # zero-duration work included, so such work waits for its crews
+            # here, also through a gap, where the other strategies start it at
+            # once (documented in pert.rst).
             tentative = optimizer.solve()
 
             max_end = time_index
@@ -6606,15 +6616,71 @@ class Pert:
         # Scan boundary grid points up through j's completion (TFP case).
         # Between consecutive boundary points capacity is constant, so checking
         # at each boundary is sufficient and avoids KeyErrors on non-boundary hours.
-        for t in _grid:
+        # The snapshot was built for work starting at t_n, so its later cells
+        # follow the running-work rule (a cell inside a gap does not limit
+        # running work); act_i would start at t, so the start rule is applied
+        # to the cell at t first (no start in a gap).
+        for k, t in enumerate(_grid):
             if t <= t_n or t >= j_end:
                 continue
-            if self._fits_with_tentative(act_i, t, res_rem, eq_rem, loc_tasks_rem, loc_workers_rem,
-                                         grid=_grid):
+            nxt = _grid[k + 1] if k + 1 < len(_grid) else t
+            closed = self._closed_at_start(act_i, t, nxt, res_rem, eq_rem, loc_tasks_rem)
+            saved = [(rem, key, rem[key][t]) for rem, key in closed if t in rem[key]]
+            for rem, key, _ in saved:
+                rem[key][t] = 0
+            try:
+                fits = self._fits_with_tentative(act_i, t, res_rem, eq_rem, loc_tasks_rem,
+                                                 loc_workers_rem, grid=_grid)
+            finally:
+                for rem, key, value in saved:
+                    rem[key][t] = value
+            if fits:
                 return t
 
         # GFP: i must start no earlier than when j finishes
         return j_end
+
+    def _closed_at_start(self, activity, t, nxt, res_rem, eq_rem, loc_tasks_rem):
+        """Snapshot entries at ``t`` that are closed for work *starting* at ``t``.
+
+        A snapshot built from an earlier time seeds the cell ``[t, nxt)`` with
+        the running-work rule, under which a cell inside a gap between
+        availability periods does not limit work.  Work starting at ``t``
+        follows the start rule instead (``*_in_cell`` with ``starts_here``):
+        it cannot start in a gap.
+
+        Args:
+            activity: The activity that would start at ``t``.
+            t: Its start, a grid point of the snapshot.
+            nxt: The next grid point (``t`` itself at the end of the grid).
+            res_rem, eq_rem, loc_tasks_rem: The snapshot's remaining capacity.
+
+        Returns:
+            list: ``(snapshot, key)`` pairs for every crew (including
+            substitutes), equipment item and zone ``activity`` uses whose
+            start-rule value at ``t`` is 0.  Pools without ``*_in_cell``
+            methods, and a zero-length cell, give none.
+        """
+        if nxt <= t:
+            return []
+        closed = []
+        crew = getattr(self.crew_pool, 'get_availability_in_cell', None)
+        if crew is not None:
+            for req in activity.getRequiredResources():
+                for skill in [req['skill_type']] + list(req.get('alternative_skill_types', [])):
+                    if skill in res_rem and crew(skill, t, nxt) == 0:
+                        closed.append((res_rem, skill))
+        equip = getattr(self.equipment_pool, 'get_availability_in_cell', None)
+        if equip is not None:
+            for eq in activity.getRequiredEquipment():
+                if eq['equipment_id'] in eq_rem and equip(eq['equipment_id'], t, nxt) == 0:
+                    closed.append((eq_rem, eq['equipment_id']))
+        locs = getattr(self.location_pool, 'get_capacity_in_cell', None)
+        if locs is not None:
+            for zone_id in activity.getZoneIds():
+                if zone_id in loc_tasks_rem and locs(zone_id, t, nxt)['max_tasks'] == 0:
+                    closed.append((loc_tasks_rem, zone_id))
+        return closed
 
     def _dynamic_rule_values(self, rule: str, eligible: list, t_n: datetime) -> list:
         """

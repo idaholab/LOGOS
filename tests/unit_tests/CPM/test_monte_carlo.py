@@ -27,6 +27,7 @@ import math
 import os
 import random
 import time
+import zlib
 from concurrent.futures.process import BrokenProcessPool
 from datetime import datetime
 
@@ -243,6 +244,13 @@ class TestDistributionJson:
         {"type": "lognormal", "median": None, "sigma": 0.2},
         {"type": "lognormal", "p50": 12, "p80": None},
         {"type": "three_point", "low": "one", "mid": 2, "high": 3},
+        {"type": "lognormal", "median": "12", "sigma": 0.2},
+        {"type": "lognormal", "p50": 12, "p80": "15"},
+        {"type": "three_point", "low": 1, "mid": "2", "high": 3},
+        {"type": "empirical", "values": [1, "2"]},
+        {"type": "empirical", "values": [1, 2], "weights": [1, "1"]},
+        {"type": "three_point", "low": 1, "mid": 2, "high": 3, "probabilities": [0.3, "0.4", 0.3]},
+        {"type": "lognormal", "median": True, "sigma": 0.2},
     ])
     def test_rejects_bad_json(self, bad):
         with pytest.raises(ValueError):
@@ -257,10 +265,12 @@ class TestDistributionJson:
                             n_samples=2)
 
     def test_streams_are_keyed_by_the_whole_id(self):
-        # Two different ids never share a stream (a 32-bit hash of the id could).
-        a = monte_carlo._task_stream(7, "T1").random(4)
-        b = monte_carlo._task_stream(7, "T1 ").random(4)
-        c = monte_carlo._task_stream(7, "T1").random(4)
+        # Two different ids never share a stream.  "plumless" and "buckeroo" have
+        # the same CRC32, so a 32-bit hash of the id would give them one stream.
+        assert zlib.crc32(b"plumless") == zlib.crc32(b"buckeroo")
+        a = monte_carlo._task_stream(7, "plumless").random(4)
+        b = monte_carlo._task_stream(7, "buckeroo").random(4)
+        c = monte_carlo._task_stream(7, "plumless").random(4)
         assert not np.array_equal(a, b) and np.array_equal(a, c)
 
 
@@ -564,7 +574,7 @@ class TestParallel:
         assert "__main__" in caplog.text
         assert _durations(p) == {x.name: x.duration for x in p.forwardDict}
 
-    @pytest.mark.parametrize("error", [RuntimeError("bootstrapping"), OSError("no processes")])
+    @pytest.mark.parametrize("error", [OSError("no processes"), BrokenProcessPool("worker died")])
     def test_a_starting_worker_does_not_fall_back(self, monkeypatch, error):
         # A worker importing an unguarded script must fail fast rather than
         # run every sample itself.

@@ -189,9 +189,14 @@ Crews, equipment, and locations can have several availability periods, for
 example one per shift. An activity starts only at a time that lies inside an
 availability period of everything it needs; it never starts in a gap between
 periods, and it waits for the next period to begin instead. Once started, an
-activity may run on into a gap and through it, whatever other work is running.
-An activity of zero duration is the exception: it takes no time, so it may
-start inside a gap. Two periods that are 60 seconds or less
+activity may run on into a gap and through it, whatever other work is running,
+and likewise on past the end of the last period. Nothing starts after the last
+period.
+An activity of zero duration is the exception to the gap rule: it holds no crew
+over time, so it starts inside a gap as soon as it is ready. The
+``md_knapsack`` strategy differs here: it charges every candidate its crews at
+the instant it starts, zero-duration work included, so under it such work
+waits for its crews, through a gap too. Two periods that are 60 seconds or less
 apart, such as one that ends at 23:59:59 and the next that starts at 00:00:00,
 are treated as continuous.
 

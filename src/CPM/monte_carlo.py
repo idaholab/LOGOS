@@ -479,6 +479,15 @@ def distribution_from_dict(d: Mapping) -> Distribution:
         if d.get(key) is not None and not isinstance(d[key], (list, tuple)):
             raise ValueError(f"{kind!r} distribution: {key!r} must be a list, "
                              f"got {type(d[key]).__name__}")
+    # Text (and true/false) where a number belongs is refused, including
+    # numeric text such as "12" that the constructors would otherwise accept.
+    for key in ('values', 'weights', 'probabilities', 'low', 'mid', 'high',
+                'median', 'sigma', 'p50', 'p80'):
+        value = d.get(key)
+        items = value if isinstance(value, (list, tuple)) else [value]
+        if any(isinstance(x, (str, bool)) for x in items):
+            raise ValueError(f"{kind!r} distribution: {key!r} must be a number, "
+                             f"got {value!r}")
     try:
         if kind == 'empirical':
             w = d.get('weights')
@@ -681,7 +690,25 @@ class MonteCarloResult:
         return sorted(self.criticality.items(), key=lambda kv: (-kv[1], kv[0]))[:n]
 
     def to_dict(self, ps: Iterable[float] = DEFAULT_PERCENTILES) -> dict:
-        """JSON-ready summary (no per-sample arrays)."""
+        """
+        JSON-ready summary of the run, without the per-sample arrays.
+
+        Parameters
+        ----------
+        ps : iterable of float, optional
+            Percentiles to report (default ``DEFAULT_PERCENTILES``).
+
+        Returns
+        -------
+        dict
+            The counts, settings and provenance fields of the result, the
+            planned durations (``None`` for a planned schedule that did not
+            complete), ``probability_of_meeting_plan``, the mean and standard
+            deviation over completed samples, and ``percentiles`` as
+            ``[{"p": ..., "hours": ..., "finish": ISO date}]`` with ``None``
+            for a percentile no completed sample reaches.  Every value is a
+            JSON type.
+        """
         out = {
             'n_samples': self.n_samples,
             'n_completed': self.n_completed,
@@ -989,7 +1016,11 @@ def run_monte_carlo(pert, distributions: Mapping[str, Union[Distribution, Mappin
         Seed for reproducible runs; generated (and reported in the result)
         when omitted.  It also seeds Python's ``random`` module before the
         planned run and every sample (for the randomized strategies); the
-        caller's ``random`` state is restored on return.
+        caller's ``random`` state is restored on return.  The module is
+        global, so other threads that use ``random`` while a run is in
+        progress share and disturb that stream: run Monte Carlo and other
+        ``random`` users in separate threads only when neither needs
+        reproducible draws.
     sgs : str, optional
         Schedule generation scheme passed to the scheduler.
     priority_rule : str, optional
