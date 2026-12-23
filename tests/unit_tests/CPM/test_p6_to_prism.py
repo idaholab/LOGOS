@@ -546,6 +546,155 @@ class TestReplanRebasesHours:
         assert _issue(r, "status", "gives no stock for it")[0].items == ["A"]
 
 
+def _task_table(rows, **columns):
+    """A TASK table with extra columns, given as {column: {p6_id: value}}."""
+    fields = TASK_FIELDS + list(columns)
+    return {"TASK": (fields, [row + [columns[c].get(row[0], "") for c in columns] for row in rows])}
+
+
+def _project(start="2025-04-07 00:00", data_date=""):
+    return {"PROJECT": (["proj_id", "proj_short_name", "clndr_id", "plan_start_date", "plan_end_date",
+                         "last_recalc_date"],
+                        [["100", "OUT-1", "1", start, "2025-04-20 00:00", data_date]])}
+
+
+class TestStartTime:
+    def test_a_later_start_time_holds_back_the_first_work(self, tmp_path):
+        r = convert_xer(_export(tmp_path, [_task("1", "A", 8), _task("2", "B", 4)], [("1", "2", "PR_FS", "0")],
+                                extra=_project("2025-04-07 07:00")))
+        t = _tasks(r)
+        assert r.plan["outage"]["start_date"] == "2025-04-07"
+        assert t["START"]["window_earliest_start_hours"] == 7
+        assert "window_earliest_start_hours" not in t["B"]
+        assert _issue(r, "outage", "starts at 07:00")
+
+    def test_without_start_end_every_source_waits(self, tmp_path):
+        tasks = [_task("1", "A", 8, cstr=("CS_MSOA", "2025-04-07 05:00")),
+                 _task("2", "B", 4, cstr=("CS_MSOA", "2025-04-07 09:00"))]
+        t = _tasks(convert_xer(_export(tmp_path, tasks, extra=_project("2025-04-07 07:00")),
+                               add_start_end=False))
+        assert (t["A"]["window_earliest_start_hours"], t["B"]["window_earliest_start_hours"]) == (7, 9)
+
+    def test_a_midnight_start_adds_nothing(self, tmp_path):
+        r = convert_xer(_export(tmp_path, [_task("1", "A", 8)]))
+        assert "window_earliest_start_hours" not in _tasks(r)["START"]
+        assert not _issue(r, "outage", "starts at")
+
+
+class TestReplanLagsAfterFinishedWork:
+    """Data date day 3, 14:00 (hour 14 of the plan). A finished at 10:00 that day; B is in progress."""
+
+    TASKS = [_task("1", "A", 48, status="TK_Complete", remain=0),
+             _task("2", "B", 30, status="TK_Active", remain=4), _task("3", "C", 10), _task("4", "D", 6)]
+    ACTUALS = {"act_start_date": {"1": "2025-04-07 10:00", "2": "2025-04-09 00:00"},
+               "act_end_date": {"1": "2025-04-09 10:00"}}
+
+    def _replan(self, tmp_path, links, actuals=None, **kw):
+        extra = _task_table(self.TASKS, **(self.ACTUALS if actuals is None else actuals))
+        return convert_xer(_export(tmp_path, [], links, data_date="2025-04-09 14:00", extra=extra),
+                           duration_basis="remaining", **kw)
+
+    def test_a_finish_to_start_lag_still_holds(self, tmp_path):
+        r = self._replan(tmp_path, [("1", "4", "PR_FS", "48"), ("1", "3", "PR_FS", "2")])
+        t = _tasks(r)
+        assert t["D"]["window_earliest_start_hours"] == 10 + 48
+        assert "window_earliest_start_hours" not in t["C"]       # 10 + 2 is before the data date
+        [note] = _issue(r, "links", "still hold")
+        assert note.items == ["A->D FS+48h: from hour 58"]
+
+    @pytest.mark.parametrize("ltype,lag,earliest", [
+        ("PR_SS", "60", -38 + 60),        # from A's actual start (hour -38)
+        ("PR_FF", "60", 10 + 60 - 6),     # D finishes 60 h after A finished
+        ("PR_SF", "100", -38 + 100 - 6),
+    ])
+    def test_other_link_types(self, tmp_path, ltype, lag, earliest):
+        t = _tasks(self._replan(tmp_path, [("1", "4", ltype, lag)]))
+        assert t["D"]["window_earliest_start_hours"] == earliest
+
+    def test_dropped_link_types_hold_nothing(self, tmp_path):
+        t = _tasks(self._replan(tmp_path, [("1", "4", "PR_SS", "60")], non_fs_links="drop"))
+        assert "window_earliest_start_hours" not in t["D"]
+
+    def test_started_successors_are_left_alone(self, tmp_path):
+        t = _tasks(self._replan(tmp_path, [("1", "2", "PR_FS", "48")]))
+        assert "window_earliest_start_hours" not in t["B"]
+
+    def test_no_actual_date(self, tmp_path):
+        r = self._replan(tmp_path, [("1", "4", "PR_FS", "48")], actuals={})
+        assert "window_earliest_start_hours" not in _tasks(r)["D"]
+        assert _issue(r, "links", "no actual date")[0].items == ["A->D"]
+
+    def test_the_release_moves_the_work_windows_too(self, tmp_path):
+        r = self._replan(tmp_path, [("1", "4", "PR_FS", "48")], supplement={"task_overrides": {
+            "D": {"time_windows": [{"earliest": 40, "latest": 100}, {"earliest": 110, "latest": 150}]}}})
+        # Day-1 hours 40-100 and 110-150 are hours -8 to 52 and 62 to 102 of the re-plan.
+        assert _tasks(r)["D"]["time_windows"] == [{"earliest": 62, "latest": 102}]
+        assert _issue(r, "constraints", "close before the activity can start")[0].items == ["D"]
+
+    def test_elapsed_stretches_the_lag(self, tmp_path):
+        tasks = [_task("1", "A", 48, status="TK_Complete", remain=0, clndr="2"), _task("4", "D", 6)]
+        extra = {**_task_table(tasks, **self.ACTUALS), "CALENDAR": CALENDARS}
+        r = convert_xer(_export(tmp_path, [], [("1", "4", "PR_FS", "40")], data_date="2025-04-09 14:00",
+                                extra=extra), duration_basis="remaining", calendar="elapsed")
+        assert _tasks(r)["D"]["window_earliest_start_hours"] == pytest.approx(10 + 40 * 4.2)
+
+
+class TestUnreadContent:
+    def test_expected_finish_suspend_and_resource_dependent(self, tmp_path):
+        tasks = [_task("1", "A", 8), _task("2", "B", 8, status="TK_Active", remain=4),
+                 _task("3", "C", 8, ttype="TT_Rsrc")]
+        r = convert_xer(_export(tmp_path, [], extra=_task_table(
+            tasks, expect_end_date={"1": "2025-04-08 00:00"}, suspend_date={"2": "2025-04-07 04:00"})))
+        msgs = {i.message.split(" (")[0].split(":")[0]: i.items for i in _issue(r, "activities")}
+        assert msgs["Expected-finish dates are not read"] == ["A"]
+        assert msgs["Suspended work"] == ["B"]
+        assert msgs["Resource-dependent activities are scheduled as task-dependent"] == ["C"]
+
+    def test_resource_calendars_and_shifts(self, tmp_path):
+        extra = {"CALENDAR": CALENDARS,
+                 "RSRC": (["rsrc_id", "rsrc_short_name", "rsrc_name", "rsrc_type", "clndr_id", "shift_id"],
+                          [["61", "MECH", "Mechanics", "RT_Labor", "2", ""],
+                           ["62", "CRANE", "Polar crane", "RT_Equip", "1", "7"],
+                           ["64", "IDLE", "Unused", "RT_Labor", "2", "7"]])}
+        r = convert_xer(_export(tmp_path, [_task("1", "A", 8)], assign=[["1", "61", "2"], ["1", "62", "1"]],
+                                extra=extra))
+        assert _issue(r, "resources", "Resource calendar 5x8")[0].items == ["MECH"]
+        assert _issue(r, "resources", "Shift-based limits")[0].items == ["CRANE"]
+
+    def test_a_plain_export_reports_none_of_these(self, tmp_path):
+        r = convert_xer(_export(tmp_path, [_task("1", "A", 8)], rsrc=RSRC[:1], assign=[["1", "61", "2"]]))
+        assert not _issue(r, "activities", "not read") and not _issue(r, "resources", "not read")
+
+
+class TestDamagedFiles:
+    def test_a_truncated_export(self, tmp_path):
+        lines = fixture.XER_PATH.read_bytes().split(b"\r\n")
+        cut = next(i for i, ln in enumerate(lines) if ln.startswith(b"%T\tTASKPRED")) + 40
+        path = tmp_path / "cut.xer"
+        path.write_bytes(b"\r\n".join(lines[:cut]) + b"\r\n")
+        r = convert_xer(path, fixture.MAPPING_PATH, fixture.SUPPLEMENT_PATH, project="UNIT2_RFO_SPRING")
+        assert _issue(r, "file", "No %E end marker")
+
+    def test_malformed_rows(self, tmp_path):
+        path = tmp_path / "bad.xer"
+        rows = ["ERMHDR\t19.12", "%R\torphan", "%T\tPROJECT", "%R\tbefore fields",
+                "%F\tproj_id\tproj_short_name\tclndr_id\tplan_start_date",
+                "%R\t100\tOUT-1\t1\t2025-04-07 00:00\tsurplus", "garbage line",
+                "%T\tTASK", "%F\t" + "\t".join(TASK_FIELDS), "%R\t" + "\t".join(_task("1", "A", 8)), "%E"]
+        path.write_bytes(("\r\n".join(rows) + "\r\n").encode())
+        problems = []
+        tables = read_xer(path, "utf-8", problems)
+        assert tables["project"][0]["proj_short_name"] == "OUT-1"
+        assert sorted(problems) == sorted([
+            "2 rows outside a table or before its field list (ignored).",
+            "1 rows with more cells than fields in PROJECT (extra cells dropped).",
+            "1 lines that are not %T / %F / %R / %E (ignored)."])
+        assert len(_issue(convert_xer(path), "file")) == 3
+
+    def test_a_whole_export_has_no_file_problems(self, npp):
+        assert not _issue(npp, "file")
+
+
 # ---------------------------------------------------------------------------
 # Constraints
 # ---------------------------------------------------------------------------
@@ -594,6 +743,18 @@ RSRC = [["61", "MECH", "Mechanics", "RT_Labor"], ["62", "CRANE", "Polar crane", 
 
 
 class TestResources:
+    @pytest.mark.parametrize("rates,warned", [
+        ([["61", "4", "2025-04-09 00:00"]], "MECH: none for the first 48 h"),
+        ([["61", "0", "2025-04-07 00:00"], ["61", "4", "2025-04-09 00:00"]], None),   # an explicit 0
+        ([["61", "4", "2025-01-01 00:00"]], None),
+    ])
+    def test_a_limit_that_starts_late(self, tmp_path, rates, warned):
+        r = convert_xer(_export(tmp_path, [_task("1", "A", 10)], rsrc=RSRC[:1], rates=rates,
+                                assign=[["1", "61", "2"]]))
+        found = _issue(r, "resources", "start after the outage start")
+        assert (found[0].items == [warned]) if warned else not found
+
+
     def test_crews_equipment_and_materials(self, tmp_path):
         r = convert_xer(_export(
             tmp_path, [_task("1", "A", 10)], rsrc=RSRC,

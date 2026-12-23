@@ -55,7 +55,9 @@ With ``duration_basis='remaining'`` the plan is a re-plan from the P6 data
 date (``PROJECT.last_recalc_date``, never earlier than the planned start):
 finished activities and their links are left out, activities in progress keep
 their remaining duration, nothing starts before the data date, and constraint
-dates are measured from it.  The plan starts on the data-date day, so hours
+dates are measured from it.  A link from a finished activity still holds:
+its successor waits for the actual finish (or start, for start-to-start and
+start-to-finish links) plus the lag.  The plan starts on the data-date day, so hours
 given from the first outage day (supplement task-override windows and restock
 deliveries, P6 user-field windows) are moved back by the days that have
 passed; windows already closed are dropped.  Consumable stock adds the
@@ -350,18 +352,30 @@ def _code(value: Any, prefix: str) -> str:
     return text[len(prefix):] if text.startswith(prefix) else text
 
 
-def read_xer(path: PathLike, encoding: str = "utf-8") -> Dict[str, List[JsonDict]]:
+def read_xer(path: PathLike, encoding: str = "utf-8",
+             problems: Optional[List[str]] = None) -> Dict[str, List[JsonDict]]:
     """Read an XER export into ``{table: [row, ...]}``.
 
     Table and field names are lower-cased; empty cells are ``None``.  Tables
     are introduced by ``%T``, their fields by ``%F`` and rows by ``%R``; ``%E``
     ends the file (P6 writes it once, at the end).
+
+    Parameters
+    ----------
+    problems : list of str, optional
+        Signs of a truncated or damaged file are appended here: no ``%E``
+        end marker, rows outside a table or before its fields, rows with more
+        cells than fields (the extra cells are dropped), and lines that are
+        none of the above.  Rows with fewer cells are padded with ``None``, as
+        P6 leaves trailing empty cells out.
     """
     tables: Dict[str, List[JsonDict]] = {}
     name: Optional[str] = None
     fields: List[str] = []
+    ended = False
+    stray: Dict[str, int] = defaultdict(int)
     with Path(path).open("r", encoding=encoding, errors="replace", newline="") as fh:
-        for raw in fh:
+        for lineno, raw in enumerate(fh, start=1):
             line = raw.rstrip("\r\n")
             if not line:
                 continue
@@ -373,12 +387,25 @@ def read_xer(path: PathLike, encoding: str = "utf-8") -> Dict[str, List[JsonDict
                 tables.setdefault(name, [])
             elif marker == "%F":
                 fields = [f.strip().lower() for f in parts[1:]]
-            elif marker == "%R" and name is not None:
+            elif marker == "%R":
+                if name is None or not fields:
+                    stray["rows outside a table or before its field list (ignored)"] += 1
+                    continue
                 values = parts[1:]
+                if len(values) > len(fields):
+                    stray[f"rows with more cells than fields in {name.upper()} (extra cells "
+                          "dropped)"] += 1
                 tables[name].append({f: _clean(values[i]) if i < len(values) else None
                                      for i, f in enumerate(fields)})
             elif marker == "%E":
-                name = None
+                name, ended = None, True
+            elif lineno > 1:
+                stray["lines that are not %T / %F / %R / %E (ignored)"] += 1
+    if problems is not None:
+        if not ended:
+            problems.append("No %E end marker: the file may be truncated, so tables at its end "
+                            "may be incomplete or missing.")
+        problems.extend(f"{n} {what}." for what, n in stray.items())
     return tables
 
 
@@ -471,7 +498,10 @@ def convert_xer(
         first = fh.readline()
     if not first.startswith("ERMHDR"):
         report.add("warning", "file", "The file has no ERMHDR header line; it may not be a P6 XER export.")
-    tables = read_xer(path, report.encoding)
+    file_problems: List[str] = []
+    tables = read_xer(path, report.encoding, file_problems)
+    for msg in file_problems:
+        report.add("warning", "file", msg)
     if "task" not in tables:
         raise ConversionError(f"{path.name} has no TASK table")
 
@@ -552,6 +582,8 @@ def convert_xer(
                    "on the earliest activity start.")
     origin = datetime.combine(start_dt.date(), datetime.min.time())
     replan_offset = (data_date - origin).total_seconds() / 3600.0 if replan else 0.0
+    # The plan starts at midnight; a later start time becomes "nothing starts before".
+    start_offset = (start_dt - origin).total_seconds() / 3600.0
     # A re-plan moves the origin to the data-date day.  Hours that the supplement
     # and the P6 user fields give from the outage start still count from the
     # first day, so they are moved back by this much (see ``_rebase_hours``).
@@ -585,6 +617,10 @@ def convert_xer(
     outage_extra.pop("target_end_date", None)
     outage_extra.pop("working_hours_per_day", None)
     outage.update(outage_extra)
+    if start_offset > 0 and not replan:
+        report.add("info", "outage", f"The outage starts at {start_dt.strftime('%H:%M')} on "
+                   f"{outage['start_date']}: the plan starts at midnight and no work starts before "
+                   f"hour {_tidy(start_offset)}.")
     if replan:
         report.add("info", "status", f"Re-plan from the P6 data date {data_date.strftime('%Y-%m-%d %H:%M')}: "
                    f"the plan starts on {outage['start_date']} and no work starts before hour "
@@ -647,6 +683,8 @@ def convert_xer(
     p6_to_id: Dict[str, str] = {}
     excluded_p6: Dict[str, str] = {}
     finished_p6: Dict[str, str] = {}      # re-plan only: done before the data date
+    finished_rows: Dict[str, JsonDict] = {}
+    unread: Dict[str, List[str]] = defaultdict(list)       # P6 content not converted
     tasks: Dict[str, JsonDict] = {}
     durations: Dict[str, float] = {}
     milestones, zero_length, in_progress, complete, duplicates = [], [], [], [], []
@@ -670,9 +708,19 @@ def convert_xer(
         status = (row.get("status_code") or "").lower()
         if replan and status == "tk_complete":
             finished_p6[p6_id] = code
+            finished_rows[p6_id] = row
             complete.append(code)
             continue
         p6_to_id[p6_id] = code
+        if row.get("expect_end_date"):
+            unread["Expected-finish dates are not read (P6 may set the remaining duration from "
+                   "them); the duration in the export is used"].append(code)
+        if row.get("suspend_date"):
+            unread["Suspended work: the suspension is not modelled; the remaining duration runs "
+                   "without the break"].append(code)
+        if ttype == "tt_rsrc":
+            unread["Resource-dependent activities are scheduled as task-dependent (resource "
+                   "calendars are not read)"].append(code)
 
         planned = _num(row.get("target_drtn_hr_cnt"))
         if planned is None:
@@ -825,6 +873,8 @@ def convert_xer(
                            in_progress)
             if complete:
                 report.add("info", "status", "Finished activities left out, with their links.", complete)
+    for msg, ids in unread.items():
+        report.add("warning", "activities", msg + ".", ids)
     for cal, ids in short_calendars.items():
         if calendar == "elapsed":
             report.add("warning", "calendar",
@@ -989,7 +1039,7 @@ def convert_xer(
         horizon_end = max(finishes) if finishes else origin + timedelta(days=60)
         report.add("info", "outage", "No target end date (PROJECT.plan_end_date) in the export; "
                    f"crew and equipment limits run to {horizon_end.strftime('%Y-%m-%d %H:%M')}.")
-    no_limit, zero_limit, rate_rounded = [], [], []
+    no_limit, zero_limit, rate_rounded, late_limit = [], [], [], []
 
     def periods(pool: Tuple[str, str], count_key: str) -> List[JsonDict]:
         rows = sorted(rates.get(pool, []))
@@ -1006,6 +1056,10 @@ def convert_xer(
             out.append({"start_date": begin.strftime(_OUT_DATETIME),
                         "end_date": min(stop, horizon_end).strftime(_OUT_DATETIME),
                         count_key: n})
+        if rows and rows[0][0] > origin and rows[0][0] < horizon_end:
+            # No row covers the outage start (an explicit 0 row would).
+            gap = (rows[0][0] - origin).total_seconds() / 3600
+            late_limit.append(f"{name}: none for the first {_tidy(gap)} h")
         if not out:
             if rows:                  # limits given, but none above zero during the outage
                 zero_limit.append(name)
@@ -1048,6 +1102,26 @@ def convert_xer(
     if no_limit:
         report.add("warning", "resources", "No limit in P6 (RSRCRATE / ROLELIMIT); capacity set to the "
                    "total demand, so these never constrain the schedule.", no_limit)
+    rsrc_cals, shifts = defaultdict(list), []
+    for (kind, pid), cat in used.items():
+        r = rsrc.get(pid) if kind == "rsrc" else None
+        if r is None or cat == "consumable":
+            continue
+        if calendar_factor(r.get("clndr_id")) > 1.0 + 1e-9:
+            rsrc_cals[calendar_label(r.get("clndr_id"))].append(pool_name((kind, pid)))
+        if r.get("shift_id"):
+            shifts.append(pool_name((kind, pid)))
+    for cal, names in rsrc_cals.items():
+        report.add("warning", "resources", f"Resource calendar {cal} is not read: these crews and "
+                   "equipment are available around the clock, within their limits.", names)
+    if shifts:
+        report.add("warning", "resources", "Shift-based limits (RSRC.shift_id) are not read: the "
+                   "limits apply all day.", shifts)
+    if late_limit:
+        report.add("warning", "resources", "Limits that start after the outage start: these crews "
+                   "and equipment have no capacity before their first limit row (P6 may instead "
+                   "apply the earliest row from the start; check the resource's units table).",
+                   late_limit)
     if zero_limit:
         report.add("warning", "resources", "Assigned, but the P6 limit is zero for the whole outage; "
                    "activities needing these cannot be scheduled.", zero_limit)
@@ -1065,10 +1139,37 @@ def convert_xer(
     to_excluded, external, leads, converted, dropped, duplicate_links = [], [], [], [], [], []
     satisfied, out_of_sequence = 0, []
     started = set(in_progress)
+    releases: Dict[str, float] = {}             # re-plan: earliest start set by finished work
+    released, no_actuals = [], []
+
+    def _release_after_finished(lk: JsonDict, row: JsonDict, pred: str, succ: str) -> None:
+        """A finished predecessor's link still holds: its actual dates plus the lag."""
+        ltype = _code(lk.get("pred_type"), "PR_") or "FS"
+        if ltype != "FS" and non_fs_links == "drop":
+            return
+        lag = _num(lk.get("lag_hr_cnt")) or 0.0
+        if calendar == "elapsed" and lag > 0:
+            lag *= calendar_factor(row.get("clndr_id") or project_calendar)
+        from_start = ltype in ("SS", "SF")
+        anchor = _parse_dt(row.get("act_start_date" if from_start else "act_end_date"))
+        if anchor is None:
+            if lag > 0:
+                no_actuals.append(f"{pred}->{succ}")
+            return
+        release = (anchor - origin).total_seconds() / 3600.0 + lag
+        if ltype in ("FF", "SF"):                   # on the successor's finish
+            release -= float(tasks[succ]["duration"])
+        if release > start_offset + 1e-9:
+            releases[succ] = max(releases.get(succ, 0.0), release)
+            released.append(f"{pred}->{succ} {ltype}{'+' if lag >= 0 else ''}{_tidy(lag)}h: "
+                            f"from hour {_tidy(release)}")
     for lk in _rows(tables, "taskpred"):
         succ_p6, pred_p6 = lk.get("task_id"), lk.get("pred_task_id")
         if pred_p6 in finished_p6:
             satisfied += 1                           # re-plan: the predecessor is done
+            if succ_p6 in p6_to_id and p6_to_id[succ_p6] not in started:
+                _release_after_finished(lk, finished_rows[pred_p6], finished_p6[pred_p6],
+                                        p6_to_id[succ_p6])
             continue
         if succ_p6 in finished_p6:
             if pred_p6 in p6_to_id:                  # finished before its predecessor
@@ -1167,15 +1268,36 @@ def convert_xer(
                 rebase.task_fields(fields, tid)
             tasks[tid].update(fields)
 
-    # ── Re-plan: nothing starts before the data date ─────────────────────
-    if replan and replan_offset > 0:
+    # ── Nothing starts before the outage start time (a re-plan: the data
+    #    date), nor before a finished predecessor's link allows ───────────
+    floors = dict(releases)
+    if start_offset > 0:
         has_pred = {s if isinstance(s, str) else s["task_id"] for t in tasks.values() for s in t["successors"]}
-        for tid, t in tasks.items():
+        for tid in tasks:
             if tid not in has_pred:
-                t["window_earliest_start_hours"] = _tidy(max(float(t.get("window_earliest_start_hours") or 0),
-                                                             replan_offset))
-                for w in t.get("time_windows") or []:
-                    w["earliest"] = _tidy(max(float(w["earliest"]), replan_offset))
+                floors[tid] = max(floors.get(tid, 0.0), start_offset)
+    late_windows = []
+    for tid, floor in floors.items():
+        t = tasks[tid]
+        t["window_earliest_start_hours"] = _tidy(max(float(t.get("window_earliest_start_hours") or 0), floor))
+        if t.get("time_windows"):
+            kept = [{**w, "earliest": _tidy(max(float(w["earliest"]), floor))}
+                    for w in t["time_windows"] if float(w["latest"]) > floor]
+            if len(kept) < len(t["time_windows"]):
+                late_windows.append(tid)
+            if kept:
+                t["time_windows"] = kept
+            else:
+                t.pop("time_windows")
+    if released:
+        report.add("info", "links", "Links from finished activities still hold: the successor "
+                   "waits for the actual date plus the lag.", released)
+    if no_actuals:
+        report.add("warning", "links", "Finished predecessors with no actual date: their lag is "
+                   "ignored.", no_actuals)
+    if late_windows:
+        report.add("warning", "constraints", "Work windows that close before the activity can "
+                   "start; dropped.", late_windows)
 
     plan: JsonDict = {
         "outage": outage,

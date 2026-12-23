@@ -35,7 +35,7 @@ plan is still written), and 2 when the file can't be converted at all.
     after the role)
   - crew and equipment limits over time (`RSRCRATE`, `ROLELIMIT`)
   - date constraints, which become time windows
-  - project dates
+  - project dates (a start time after midnight holds back the first work)
 
   Level-of-effort and WBS-summary activities are left out.
 - **Mid-outage exports** (`--duration-basis remaining`) become a re-plan from
@@ -44,7 +44,8 @@ plan is still written), and 2 when the file can't be converted at all.
   supplement or P6 user fields give from the first outage day (work windows,
   restock deliveries) move to the data-date day, windows already closed are
   dropped, and consumable stock takes off what finished and in-progress work
-  used.
+  used. A link from finished work still holds: its successor waits for the
+  actual finish (or start) plus the lag.
 - **Calendars** (`--calendar`): P6 durations and lags are working hours on
   each activity's calendar, while PRISM runs work around the clock.
   `continuous` (the default) keeps the P6 hours, so work on a 5-day, 8-hour
@@ -81,8 +82,12 @@ Each one is reported when it applies.
   and days are worked, and holidays, are not modelled.
 - Milestones get a small positive duration (0.001 h by default), because the
   plan format needs one.
-- Not read yet: shift-based limits, resource calendars, expected-finish dates
-  and suspend/resume dates.
+- Not read yet: shift-based limits, resource calendars, expected-finish dates,
+  suspend/resume dates and resource-dependent scheduling.
+- A crew or equipment limit whose first row is dated after the outage start
+  leaves no capacity before it.
+- A truncated or damaged export (no `%E` end marker, rows outside a table or
+  with extra cells) still converts, with a warning.
 
 ## The round-trip fixture
 
