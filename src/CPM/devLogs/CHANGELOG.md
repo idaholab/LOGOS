@@ -2,6 +2,39 @@
 
 ## [Unreleased]
 
+### Behavior change — the plan of record is a plain run with the rule (2026-12-23)
+
+The baseline policy took its order from a schedule run with the rule's values
+frozen as priorities, which gives a different schedule from a plain run with
+the rule in 175 of 520 plan-rule pairs tested (the example plans and the demo
+outage, every static rule). The order now comes from a plain run with the rule
+(its values only break ties), and replaying it gives that run's schedule in 515
+of the 520; the other 5, all resource-based rules on the demo outage, finish
+within 1 h of it. `planned_duration` can therefore change for a given rule.
+
+- Tests: `test_monte_carlo.py::TestRunner::test_plan_of_record_is_a_plain_run_with_the_rule`;
+  `test_planned_duration_is_the_rules_schedule` now compares with a plain run.
+
+### Behavior change — sampled durations change for a given seed (2026-12-23)
+
+Each activity's random stream was keyed by a 32-bit hash of its id, so two
+ids could share a stream. It is now keyed by the id itself; the draws for a
+given seed are different from before, and still unchanged when other
+activities' distributions are added or removed.
+
+### Fix — Monte Carlo input and worker errors (2026-12-23)
+
+- A distribution with a non-list `values`, `weights` or `probabilities`, or a
+  null or text number, raised `TypeError` without the activity id; it now
+  raises the documented `ValueError`, naming the activity.
+- An error raised by a sample inside a worker was reported as "worker
+  processes could not run" and every sample was rerun in one process; only a
+  failure to run the workers (`BrokenProcessPool`, `OSError`) falls back now.
+- Each worker receives only its own samples' draws, not the whole matrix.
+- Tests: `test_monte_carlo.py` (`test_rejects_bad_json`,
+  `test_bad_json_names_the_activity`, `test_an_error_in_a_sample_is_not_a_start_failure`,
+  `test_each_worker_gets_only_its_draws`).
+
 ### Fix — Monte Carlo runs with a randomized strategy are reproducible (2026-12-22)
 
 `sgs='max_use_res_shuffled'` and the `random` priority rule draw from Python's
@@ -54,7 +87,7 @@ period began shortly after (in `example_10.json`, C101 started at 07:13 although
 HP_TECH is available from 08:00; it now starts at 08:00).
 
 - Work already running may still continue into a gap, as before.
-- Two periods less than 60 s apart (`23:59:59` → `00:00:00`) are continuous
+- Two periods 60 s or less apart (`23:59:59` → `00:00:00`) are continuous
   (`outage_data.GAP_TOLERANCE`).
 - Only the scheduler's feasibility check changed (`get_*_in_cell`,
   `*_on_grid`). `get_*_in_range` is unchanged; the constrained-chain analytics

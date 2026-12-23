@@ -1431,19 +1431,69 @@ class ResourcePool:
 
     def get_availability_in_cell(self, skill_type: str, start: datetime, end: datetime,
                                  starts_here: bool = True) -> int:
-        """The scheduler's per-cell availability (see ResourceAvailability)."""
+        """
+        The scheduler's availability of one crew in one snapshot cell.
+
+        Parameters
+        ----------
+        skill_type : str
+            The crew to query.
+        start, end : datetime
+            The cell, ``[start, end)``.
+        starts_here : bool
+            True for the cell where work would start (closed in a gap), False
+            for a later cell (inside a gap it does not limit running work).
+
+        Returns
+        -------
+        int
+            Units available (see :meth:`ResourceAvailability.get_availability_in_cell`);
+            0 for an unknown crew.
+        """
         if skill_type not in self.resources:
             return 0
         return self.resources[skill_type].get_availability_in_cell(start, end, starts_here)
 
     def availability_upper_bound(self, skill_type: str, start: datetime) -> int:
-        """Upper bound of the cell availability from ``start`` (see ResourceAvailability)."""
+        """
+        Most crew any cell starting at ``start`` can have.
+
+        Parameters
+        ----------
+        skill_type : str
+            The crew to query.
+        start : datetime
+            Where the cell starts.
+
+        Returns
+        -------
+        int
+            Upper bound of :meth:`get_availability_in_cell` from ``start``
+            (see :meth:`ResourceAvailability.availability_upper_bound`); 0 for
+            an unknown crew.
+        """
         if skill_type not in self.resources:
             return 0
         return self.resources[skill_type].availability_upper_bound(start)
 
     def availability_on_grid(self, skill_type: str, grid: List[datetime]) -> List[int]:
-        """Per-point availability on a sorted grid (see ResourceAvailability)."""
+        """
+        The scheduler's availability of one crew on a grid.
+
+        Parameters
+        ----------
+        skill_type : str
+            The crew to query.
+        grid : list of datetime
+            Sorted grid points; cell ``i`` is ``[grid[i], grid[i+1])`` and
+            work starts in cell 0.
+
+        Returns
+        -------
+        list of int
+            One value per point (see :meth:`ResourceAvailability.availability_on_grid`);
+            all 0 for an unknown crew.
+        """
         if skill_type not in self.resources:
             return [0] * len(grid)
         return self.resources[skill_type].availability_on_grid(grid)
@@ -1628,13 +1678,47 @@ class EquipmentPool:
 
     def get_availability_in_cell(self, equipment_id: str, start: datetime, end: datetime,
                                  starts_here: bool = True) -> int:
-        """The scheduler's per-cell availability (see EquipmentAvailability)."""
+        """
+        The scheduler's availability of one piece of equipment in one snapshot cell.
+
+        Parameters
+        ----------
+        equipment_id : str
+            The piece of equipment to query.
+        start, end : datetime
+            The cell, ``[start, end)``.
+        starts_here : bool
+            True for the cell where work would start (closed in a gap), False
+            for a later cell (inside a gap it does not limit running work).
+
+        Returns
+        -------
+        int
+            Units available (see :meth:`EquipmentAvailability.get_availability_in_cell`);
+            0 for an unknown piece of equipment.
+        """
         if equipment_id not in self.equipment:
             return 0
         return self.equipment[equipment_id].get_availability_in_cell(start, end, starts_here)
 
     def availability_on_grid(self, equipment_id: str, grid: List[datetime]) -> List[int]:
-        """Per-point availability on a sorted grid (see EquipmentAvailability)."""
+        """
+        The scheduler's availability of one piece of equipment on a grid.
+
+        Parameters
+        ----------
+        equipment_id : str
+            The piece of equipment to query.
+        grid : list of datetime
+            Sorted grid points; cell ``i`` is ``[grid[i], grid[i+1])`` and
+            work starts in cell 0.
+
+        Returns
+        -------
+        list of int
+            One value per point (see :meth:`EquipmentAvailability.availability_on_grid`);
+            all 0 for an unknown piece of equipment.
+        """
         if equipment_id not in self.equipment:
             return [0] * len(grid)
         return self.equipment[equipment_id].availability_on_grid(grid)
@@ -1827,13 +1911,49 @@ class LocationPool:
 
     def get_capacity_in_cell(self, location_id: str, start: datetime, end: datetime,
                              starts_here: bool = True) -> Dict:
-        """The scheduler's per-cell capacity (see LocationAvailability)."""
+        """
+        The scheduler's capacity of one location in one snapshot cell.
+
+        Parameters
+        ----------
+        location_id : str
+            The location to query.
+        start, end : datetime
+            The cell, ``[start, end)``.
+        starts_here : bool
+            True for the cell where work would start, False for a later cell.
+
+        Returns
+        -------
+        dict
+            ``{'max_tasks': int, 'max_workers': int or None}`` (see
+            :meth:`LocationAvailability.get_capacity_in_cell`); for an unknown
+            location ``max_tasks`` is 0 (closed) and ``max_workers`` None.
+        """
         if location_id not in self.locations:
             return {'max_tasks': 0, 'max_workers': None}
         return self.locations[location_id].get_capacity_in_cell(start, end, starts_here)
 
     def capacity_on_grid(self, location_id: str, grid: List[datetime]):
-        """Per-point ``(max_tasks, max_workers)`` lists on a sorted grid."""
+        """
+        The scheduler's capacity of one location on a grid.
+
+        Parameters
+        ----------
+        location_id : str
+            The location to query.
+        grid : list of datetime
+            Sorted grid points; cell ``i`` is ``[grid[i], grid[i+1])``.
+
+        Returns
+        -------
+        tuple of (list of int, list of int or None)
+            ``(max_tasks, max_workers)``, one value per point (see
+            :meth:`LocationAvailability.capacity_on_grid`).  For an unknown
+            location each cell is as :meth:`get_capacity_in_cell` gives it
+            (closed, no worker limit) and the last point as
+            :meth:`get_capacity` (0, 0).
+        """
         if location_id not in self.locations:
             return [0] * len(grid), [None] * (len(grid) - 1) + [0]
         return self.locations[location_id].capacity_on_grid(grid)

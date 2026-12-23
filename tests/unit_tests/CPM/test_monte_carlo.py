@@ -27,6 +27,7 @@ import math
 import os
 import random
 import time
+from concurrent.futures.process import BrokenProcessPool
 from datetime import datetime
 
 import numpy as np
@@ -236,10 +237,31 @@ class TestDistributionJson:
         {"type": "empirical", "values": [1], "extra": 1},
         {"type": "lognormal", "median": 12, "sigma": 0.2, "p50": 12},
         "three_point",
+        {"type": "three_point", "low": 1, "mid": 2, "high": 3, "probabilities": 0.5},
+        {"type": "empirical", "values": 5},
+        {"type": "empirical", "values": [1, 2], "weights": "equal"},
+        {"type": "lognormal", "median": None, "sigma": 0.2},
+        {"type": "lognormal", "p50": 12, "p80": None},
+        {"type": "three_point", "low": "one", "mid": 2, "high": 3},
     ])
     def test_rejects_bad_json(self, bad):
         with pytest.raises(ValueError):
             distribution_from_dict(bad)
+
+    def test_bad_json_names_the_activity(self):
+        p = _chain([4.0, 3.0])
+        with pytest.raises(ValueError, match="activity 'T0'.*must be a list"):
+            run_monte_carlo(p, {"T0": {"type": "empirical", "values": 5}}, n_samples=2)
+        with pytest.raises(ValueError, match="activity 'T0'.*invalid value"):
+            run_monte_carlo(p, {"T0": {"type": "lognormal", "median": None, "sigma": 0.2}},
+                            n_samples=2)
+
+    def test_streams_are_keyed_by_the_whole_id(self):
+        # Two different ids never share a stream (a 32-bit hash of the id could).
+        a = monte_carlo._task_stream(7, "T1").random(4)
+        b = monte_carlo._task_stream(7, "T1 ").random(4)
+        c = monte_carlo._task_stream(7, "T1").random(4)
+        assert not np.array_equal(a, b) and np.array_equal(a, c)
 
 
 # ---------------------------------------------------------------------------
@@ -476,6 +498,22 @@ class _FailingPool:
     error: Exception = OSError("no processes")
 
 
+class _PoolWhoseSampleFails:
+    """Stands in for ProcessPoolExecutor: the workers start, a sample raises."""
+
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def map(self, *args):
+        raise RuntimeError("a sample failed in the worker")
+
+
 class TestParallel:
     def test_auto_stays_serial_for_quick_runs(self):
         assert auto_workers(1000, 0.001, cpu_count=12) == 1
@@ -513,7 +551,7 @@ class TestParallel:
         r = run_monte_carlo(p, _spread(p), n_samples=3, seed=2, n_workers=8)
         assert r.n_workers == 3
 
-    @pytest.mark.parametrize("error", [OSError("no processes"), RuntimeError("bootstrapping")])
+    @pytest.mark.parametrize("error", [OSError("no processes"), BrokenProcessPool("worker died")])
     def test_falls_back_to_one_process(self, monkeypatch, caplog, error):
         p = _load(EXAMPLE_10)
         a = run_monte_carlo(p, _spread(p), n_samples=12, seed=5)
@@ -526,15 +564,46 @@ class TestParallel:
         assert "__main__" in caplog.text
         assert _durations(p) == {x.name: x.duration for x in p.forwardDict}
 
-    def test_a_starting_worker_does_not_fall_back(self, monkeypatch):
+    @pytest.mark.parametrize("error", [RuntimeError("bootstrapping"), OSError("no processes")])
+    def test_a_starting_worker_does_not_fall_back(self, monkeypatch, error):
         # A worker importing an unguarded script must fail fast rather than
         # run every sample itself.
         p = _load(EXAMPLE_10)
-        monkeypatch.setattr(_FailingPool, "error", RuntimeError("bootstrapping"))
+        monkeypatch.setattr(_FailingPool, "error", error)
         monkeypatch.setattr(monte_carlo, "ProcessPoolExecutor", _FailingPool)
         monkeypatch.setattr(monte_carlo, "_starting_worker", lambda: True)
-        with pytest.raises(RuntimeError, match="bootstrapping"):
+        with pytest.raises(type(error)):
             run_monte_carlo(p, _spread(p), n_samples=12, seed=5, n_workers=4)
+
+    def test_an_error_in_a_sample_is_not_a_start_failure(self, monkeypatch, caplog):
+        p = _load(EXAMPLE_10)
+        before = _durations(p)
+        monkeypatch.setattr(monte_carlo, "ProcessPoolExecutor", _PoolWhoseSampleFails)
+        with caplog.at_level("WARNING", logger=monte_carlo.logger.name):
+            with pytest.raises(RuntimeError, match="a sample failed"):
+                run_monte_carlo(p, _spread(p), n_samples=12, seed=5, n_workers=4)
+        assert "__main__" not in caplog.text                 # no "could not start" advice
+        assert _durations(p) == before                        # and the plan is restored
+
+    def test_each_worker_gets_only_its_draws(self, monkeypatch):
+        seen = []
+        real = monte_carlo._run_samples
+
+        def spy(pert, ids, draws, columns, *rest):
+            seen.append((draws.shape[1], len(columns)))
+            return real(pert, ids, draws, columns, *rest)
+
+        class _InProcessPool(_PoolWhoseSampleFails):
+            def map(self, fn, *iterables):
+                return [spy(pickle.loads(args[0]), *args[1:]) for args in zip(*iterables)]
+
+        import pickle
+        p = _load(EXAMPLE_10)
+        serial = run_monte_carlo(p, _spread(p), n_samples=10, seed=4)
+        monkeypatch.setattr(monte_carlo, "ProcessPoolExecutor", _InProcessPool)
+        par = run_monte_carlo(p, _spread(p), n_samples=10, seed=4, n_workers=3)
+        assert seen == [(4, 4), (3, 3), (3, 3)]
+        assert np.array_equal(serial.finish_hours, par.finish_hours)
 
 
 # ---------------------------------------------------------------------------
@@ -585,10 +654,26 @@ class TestPlanOfRecord:
     def test_planned_duration_is_the_rules_schedule(self, rule):
         p = _load(NPP_OUTAGE)
         ref = p.clone_for_analysis()
-        ref.priorities = _baseline_priorities(ref, rule)
-        expected = ref.calculateScheduleWithResources(priority_rule="")["scheduled_duration"]
+        ref.generateInfo()
+        expected = ref.calculateScheduleWithResources(priority_rule=rule)["scheduled_duration"]
         r = run_monte_carlo(p, _spread(p, 1.0, 1.2), n_samples=4, seed=2, priority_rule=rule)
         assert r.planned_duration == pytest.approx(expected)
+
+    @pytest.mark.parametrize("plan,rule", [(EXAMPLE_10, "grpw"), (NPP_OUTAGE, "grpw"),
+                                           (NPP_OUTAGE, "lf"), (NPP_OUTAGE, "")])
+    def test_plan_of_record_is_a_plain_run_with_the_rule(self, plan, rule):
+        # The order comes from scheduling with the rule itself, not with its
+        # values frozen (which gives a different schedule for some rules).
+        p = _load(plan)
+        ref = p.clone_for_analysis()
+        ref.generateInfo()
+        ref.calculateScheduleWithResources(priority_rule=rule)
+        plain = schedule_start_hours(ref)
+        p.generateInfo()
+        order = monte_carlo._plan_of_record(p, rule, "max_use_res_ranked")
+        p.priorities = order
+        p.calculateScheduleWithResources(priority_rule="")
+        assert schedule_start_hours(p) == plain
 
     def test_planned_schedule_replays_exactly(self):
         p = _load(NPP_OUTAGE)

@@ -190,7 +190,8 @@ example one per shift. An activity starts only at a time that lies inside an
 availability period of everything it needs; it never starts in a gap between
 periods, and it waits for the next period to begin instead. Once started, an
 activity may run on into a gap and through it, whatever other work is running.
-Two periods that are less than 60 seconds
+An activity of zero duration is the exception: it takes no time, so it may
+start inside a gap. Two periods that are 60 seconds or less
 apart, such as one that ends at 23:59:59 and the next that starts at 00:00:00,
 are treated as continuous.
 

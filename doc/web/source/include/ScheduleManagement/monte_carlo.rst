@@ -102,8 +102,11 @@ The ``priority_policy`` argument decides how the scheduler orders the
 activities in each sample.
 
 - ``'baseline'`` (**default**): the *plan of record*. The plan is scheduled
-  once with the planned durations, and every sample then dispatches the
-  activities in the order that schedule started them. This models a crew
+  once with the rule and the planned durations, as a plain run would, and
+  every sample then dispatches the activities in the order that schedule
+  started them. Replaying that order on the planned durations gives the
+  plan's schedule in nearly every case (515 of 520 plan-rule pairs tested; the
+  others, all resource-based rules, finish within 1 h of it). This models a crew
   working to a fixed plan whose sequence was set before the durations were
   known. If ``pert.priorities`` is set, it fixes the order instead.
 - ``'per_sample'``: the priorities are recomputed from each sample's
@@ -157,7 +160,8 @@ samples. The draws, and the scheduler's random state for every sample, are
 fixed before the samples are split, so the result does not depend on the
 number of workers, whatever the strategy.
 
-On macOS and Windows, processes are started by *spawning*. A script that calls
+On macOS and Windows, and on Linux from Python 3.14, processes are started by
+*spawning*. A script that calls
 ``run_monte_carlo`` with workers must then guard its entry point with
 ``if __name__ == "__main__":``. If the worker processes cannot be started, the
 run falls back to a single process with a warning that names the guard.
@@ -170,7 +174,9 @@ priority_rule, priority_policy, n_workers)`` accepts:
 
 - **pert**: the plan, with resource pools and a start time. Its durations and
   priorities are restored on return. Its schedule state is that of the last
-  sample, so the scheduler must be rerun to get the planned schedule back.
+  run in this process (the last sample with one process, the planned schedule
+  with several), so the scheduler must be rerun to get the planned schedule
+  back.
 - **distributions**: ``{task_id: distribution}``, as objects or JSON forms.
 - **n_samples** (int): the number of samples (**default**: 1000).
 - **seed** (int, optional): the seed. When it is omitted, a seed is generated

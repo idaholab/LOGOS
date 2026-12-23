@@ -32,8 +32,11 @@ Priority policy
 ---------------
 ``priority_policy='baseline'`` (the default) fixes the task order once and
 keeps it for every sample: the plan of record.  The plan is scheduled with the
-rule on the *planned* durations, and every sample then dispatches the
-activities in the order that schedule started them.  This models executing a
+rule on the *planned* durations, as a plain run would, and every sample then
+dispatches the activities in the order that schedule started them.  The
+planned schedule reported is that dispatch on the planned durations; it
+matches the plain run in all but a few cases (5 of 520 plan-rule pairs tested,
+all with resource-based rules, finishing within 1 h of it).  This models executing a
 plan whose sequence was set before the durations were known, the usual
 non-anticipative policy for stochastic RCPSP.
 
@@ -60,8 +63,9 @@ activity missed all of its time windows (the scheduler drops it, and its
 successors can never start), a budget ran out (e.g. a crew's dose budget
 cannot cover the next task once earlier tasks ran long), or the run hit the
 scheduler's time limit.  :attr:`MonteCarloResult.blocked` names the activities
-that could not start, which usually points to the cause.  An incomplete sample has no finish, so it is recorded as an
-infinite finish rather than dropped: it counts as "not finished" in
+that could not start, which usually points to the cause.  An incomplete
+sample has no finish, so it is recorded as an infinite finish rather than
+dropped: it counts as "not finished" in
 :meth:`MonteCarloResult.probability_of_finishing_by`, and a percentile is
 infinite when incomplete samples reach into its tail.  Leaving such samples
 out would make the forecast look better than it is.  The criticality index and
@@ -74,9 +78,10 @@ the machine's cores when the run is long enough to pay for starting them
 (estimated from the planned schedule, which is run first).  The draws, and
 the scheduler's ``random`` seed for every sample (used by the shuffled
 strategy and the ``random`` rule), are fixed before the split, so the result
-does not depend on the number of workers.  On platforms that start processes by *spawning* (macOS and Windows),
-a script that calls :func:`run_monte_carlo` with workers must guard its entry
-point with ``if __name__ == "__main__":``.  If the worker processes cannot be
+does not depend on the number of workers.  Where processes are started by
+*spawning* (macOS, Windows, and Linux from Python 3.14), a script that calls
+:func:`run_monte_carlo` with workers must guard its entry point with
+``if __name__ == "__main__":``.  If the worker processes cannot be
 started the run falls back to a single process, with a warning.
 """
 from __future__ import annotations
@@ -89,7 +94,6 @@ import os
 import pickle
 import random
 import time
-import zlib
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass, field
@@ -107,6 +111,9 @@ SWANSON_PROBABILITIES: Tuple[float, float, float] = (0.3, 0.4, 0.3)
 
 DEFAULT_PERCENTILES: Tuple[int, ...] = (50, 80, 90)
 """Finish-date percentiles reported by default."""
+
+FINISH_TOLERANCE_HOURS = 1e-9
+"""A finish this close after a target time still counts as meeting it (float noise)."""
 
 PRIORITY_POLICIES: Tuple[str, ...] = ('baseline', 'per_sample')
 """Accepted values of ``priority_policy``."""
@@ -190,15 +197,43 @@ class Empirical:
         _check_provenance(self.source, self.n_observations)
 
     def sample(self, rng: np.random.Generator, size: int) -> np.ndarray:
-        """Draw ``size`` durations (hours)."""
+        """
+        Draw durations.
+
+        Parameters
+        ----------
+        rng : numpy.random.Generator
+            Random stream to draw from.
+        size : int
+            Number of draws.
+
+        Returns
+        -------
+        numpy.ndarray
+            ``size`` durations (hours).
+        """
         return rng.choice(np.asarray(self.values), size=size, p=self.weights)
 
     def mean(self) -> float:
-        """Expected duration (hours)."""
+        """
+        Expected duration.
+
+        Returns
+        -------
+        float
+            Mean duration (hours).
+        """
         return float(np.average(self.values, weights=self.weights))
 
     def to_dict(self) -> dict:
-        """JSON form, readable by :func:`distribution_from_dict`."""
+        """
+        JSON form of the distribution.
+
+        Returns
+        -------
+        dict
+            ``{"type": ..., ...}``, readable by :func:`distribution_from_dict`.
+        """
         d = {'type': self.type_name, 'values': list(self.values)}
         if self.weights is not None:
             d['weights'] = list(self.weights)
@@ -244,16 +279,44 @@ class ThreePoint:
         _check_provenance(self.source, self.n_observations)
 
     def sample(self, rng: np.random.Generator, size: int) -> np.ndarray:
-        """Draw ``size`` durations (hours)."""
+        """
+        Draw durations.
+
+        Parameters
+        ----------
+        rng : numpy.random.Generator
+            Random stream to draw from.
+        size : int
+            Number of draws.
+
+        Returns
+        -------
+        numpy.ndarray
+            ``size`` durations (hours).
+        """
         return rng.choice(np.array([self.low, self.mid, self.high]), size=size,
                           p=self.probabilities)
 
     def mean(self) -> float:
-        """Expected duration (hours)."""
+        """
+        Expected duration.
+
+        Returns
+        -------
+        float
+            Mean duration (hours).
+        """
         return float(np.dot([self.low, self.mid, self.high], self.probabilities))
 
     def to_dict(self) -> dict:
-        """JSON form, readable by :func:`distribution_from_dict`."""
+        """
+        JSON form of the distribution.
+
+        Returns
+        -------
+        dict
+            ``{"type": ..., ...}``, readable by :func:`distribution_from_dict`.
+        """
         d = {'type': self.type_name, 'low': self.low, 'mid': self.mid, 'high': self.high,
              'probabilities': list(self.probabilities)}
         return _with_provenance(d, self)
@@ -293,22 +356,69 @@ class LogNormal:
     @classmethod
     def from_percentiles(cls, p50: float, p80: float, source: str = '',
                          n_observations: Optional[int] = None) -> 'LogNormal':
-        """Lognormal through a given P50 and P80 (``0 < p50 <= p80``)."""
+        """
+        Lognormal through a given P50 and P80.
+
+        Parameters
+        ----------
+        p50, p80 : float
+            Median and 80th percentile (hours), ``0 < p50 <= p80``.
+        source, n_observations
+            Provenance, as for :class:`Empirical`.
+
+        Returns
+        -------
+        LogNormal
+            ``median = p50``, ``sigma = ln(p80 / p50) / z_0.8``.
+
+        Raises
+        ------
+        ValueError
+            If the percentiles are not ``0 < p50 <= p80`` and finite.
+        """
         p50, p80 = float(p50), float(p80)
         if not (p50 > 0 and p80 >= p50 and math.isfinite(p80)):
             raise ValueError(f"LogNormal.from_percentiles needs 0 < p50 <= p80, got {p50}, {p80}")
         return cls(p50, math.log(p80 / p50) / _Z80, source=source, n_observations=n_observations)
 
     def sample(self, rng: np.random.Generator, size: int) -> np.ndarray:
-        """Draw ``size`` durations (hours)."""
+        """
+        Draw durations.
+
+        Parameters
+        ----------
+        rng : numpy.random.Generator
+            Random stream to draw from.
+        size : int
+            Number of draws.
+
+        Returns
+        -------
+        numpy.ndarray
+            ``size`` durations (hours).
+        """
         return self.median * np.exp(self.sigma * rng.standard_normal(size))
 
     def mean(self) -> float:
-        """Expected duration (hours)."""
+        """
+        Expected duration.
+
+        Returns
+        -------
+        float
+            Mean duration (hours).
+        """
         return self.median * math.exp(0.5 * self.sigma ** 2)
 
     def to_dict(self) -> dict:
-        """JSON form, readable by :func:`distribution_from_dict`."""
+        """
+        JSON form of the distribution.
+
+        Returns
+        -------
+        dict
+            ``{"type": ..., ...}``, readable by :func:`distribution_from_dict`.
+        """
         return _with_provenance({'type': self.type_name, 'median': self.median,
                                  'sigma': self.sigma}, self)
 
@@ -365,6 +475,10 @@ def distribution_from_dict(d: Mapping) -> Distribution:
     extra = set(d) - allowed[kind] - {'type', 'source', 'n_observations'}
     if extra:
         raise ValueError(f"unexpected keys for {kind!r} distribution: {sorted(extra)}")
+    for key in ('values', 'weights', 'probabilities'):
+        if d.get(key) is not None and not isinstance(d[key], (list, tuple)):
+            raise ValueError(f"{kind!r} distribution: {key!r} must be a list, "
+                             f"got {type(d[key]).__name__}")
     try:
         if kind == 'empirical':
             w = d.get('weights')
@@ -379,6 +493,8 @@ def distribution_from_dict(d: Mapping) -> Distribution:
         return LogNormal.from_percentiles(d['p50'], d['p80'], **prov)
     except KeyError as exc:
         raise ValueError(f"{kind!r} distribution is missing key {exc.args[0]!r}") from None
+    except TypeError as exc:            # e.g. a null or text value where a number belongs
+        raise ValueError(f"{kind!r} distribution has an invalid value: {exc}") from None
 
 
 def _as_distribution(task_id: str, dist) -> Distribution:
@@ -405,6 +521,20 @@ class MonteCarloResult:
 
     Attributes
     ----------
+    n_samples : int
+        Number of samples run.
+    sgs : str
+        Schedule-generation strategy used.
+    priority_rule : str
+        Priority rule (``''``: the scheduler's default).
+    priority_policy : str
+        ``'baseline'`` or ``'per_sample'``.
+    start_time : datetime
+        Outage start; every hour is counted from it.
+    elapsed_seconds : float
+        Wall-clock time of the run.
+    n_workers : int
+        Processes the samples ran on.
     finish_hours : numpy.ndarray
         Project finish of every sample, ``inf`` for an incomplete one.
     planned_duration : float
@@ -457,11 +587,26 @@ class MonteCarloResult:
 
     def percentile(self, p: float) -> float:
         """
-        Finish (hours) by which a fraction ``p``/100 of samples are done.
+        Finish by which a fraction ``p``/100 of the samples are done.
 
         Uses the inverted empirical CDF, so the value is always one of the
-        sampled finishes; ``inf`` when incomplete samples reach the
-        percentile.
+        sampled finishes.
+
+        Parameters
+        ----------
+        p : float
+            Percentile, in ``[0, 100]``.
+
+        Returns
+        -------
+        float
+            Finish (hours); ``inf`` when incomplete samples reach the
+            percentile.
+
+        Raises
+        ------
+        ValueError
+            If ``p`` is outside ``[0, 100]``.
         """
         if not 0 <= p <= 100:
             raise ValueError(f"percentile must be in [0, 100], got {p}")
@@ -470,19 +615,69 @@ class MonteCarloResult:
         return float(ordered[idx])
 
     def percentiles(self, ps: Iterable[float] = DEFAULT_PERCENTILES) -> Dict[float, float]:
-        """``{p: finish hours}`` for each requested percentile."""
+        """
+        Several percentiles at once.
+
+        Parameters
+        ----------
+        ps : iterable of float
+            Percentiles, each in ``[0, 100]`` (default
+            :data:`DEFAULT_PERCENTILES`).
+
+        Returns
+        -------
+        dict
+            ``{p: finish hours}``, as :meth:`percentile`.
+        """
         return {p: self.percentile(p) for p in ps}
 
     def probability_of_finishing_by(self, hours: float) -> float:
-        """Fraction of all samples that finish at or before ``hours``."""
-        return float(np.mean(self.finish_hours <= hours + 1e-9))
+        """
+        Probability of finishing by a given time.
+
+        Parameters
+        ----------
+        hours : float
+            Hours from the outage start.
+
+        Returns
+        -------
+        float
+            Fraction of all samples (incomplete ones count as late) that finish
+            at or before ``hours``, within :data:`FINISH_TOLERANCE_HOURS`.
+        """
+        return float(np.mean(self.finish_hours <= hours + FINISH_TOLERANCE_HOURS))
 
     def finish_datetime(self, hours: float) -> datetime:
-        """Calendar time of a finish expressed in hours from the start."""
+        """
+        Calendar time of a finish.
+
+        Parameters
+        ----------
+        hours : float
+            Hours from the outage start.
+
+        Returns
+        -------
+        datetime
+            ``start_time + hours``.
+        """
         return self.start_time + timedelta(hours=float(hours))
 
     def most_critical(self, n: int = 10) -> Sequence[Tuple[str, float]]:
-        """The ``n`` activities with the highest criticality index."""
+        """
+        The activities most often on the critical chain.
+
+        Parameters
+        ----------
+        n : int
+            How many to return.
+
+        Returns
+        -------
+        list of (str, float)
+            ``(task_id, criticality)``, highest first; ties by id.
+        """
         return sorted(self.criticality.items(), key=lambda kv: (-kv[1], kv[0]))[:n]
 
     def to_dict(self, ps: Iterable[float] = DEFAULT_PERCENTILES) -> dict:
@@ -538,14 +733,18 @@ def _scheduler_seed(seed: int, sample: Optional[int]) -> int:
     ``n_workers``.  ``sample=None`` is the planned run.
     """
     key = 0 if sample is None else int(sample) + 1
-    return int(np.random.SeedSequence([seed, _SCHEDULER_STREAM, key]).generate_state(1, np.uint64)[0])
+    state = np.random.SeedSequence([seed, _SCHEDULER_STREAM, key]).generate_state(1, np.uint64)
+    return int(state[0])
 
 
 def _task_stream(seed: int, task_id: str) -> np.random.Generator:
     # One stream per activity, keyed by its id: adding or removing another
     # activity's distribution leaves this activity's draws unchanged (common
     # random numbers when comparing scenarios).
-    return np.random.default_rng([seed, zlib.crc32(task_id.encode('utf-8'))])
+    # The id's bytes, with their length first, key the stream: two different
+    # ids never share one (a 32-bit hash of the id could).
+    raw = task_id.encode('utf-8')
+    return np.random.default_rng([seed, len(raw), *raw])
 
 
 def plan_order_priorities(starts: Mapping[str, Optional[float]],
@@ -582,7 +781,20 @@ def plan_order_priorities(starts: Mapping[str, Optional[float]],
 
 
 def schedule_start_hours(pert) -> Dict[str, Optional[float]]:
-    """``{task_id: start hour}`` of the last schedule run (``None``: not started)."""
+    """
+    Start hours of the plan's last schedule run.
+
+    Parameters
+    ----------
+    pert : Pert
+        A plan that has been scheduled.
+
+    Returns
+    -------
+    dict
+        ``{task_id: hours from pert.startTime}``; ``None`` for an activity
+        that did not start.
+    """
     t0 = pert.startTime
     out: Dict[str, Optional[float]] = {}
     for name, act in _activity_map(pert).items():
@@ -593,12 +805,16 @@ def schedule_start_hours(pert) -> Dict[str, Optional[float]]:
 
 
 def _plan_of_record(pert, priority_rule: str, sgs: str) -> Dict[str, float]:
-    """Fixed order for the baseline policy: the plan's own schedule order."""
+    """Fixed order for the baseline policy: the plan's own schedule order.
+
+    The plan is scheduled with the rule, exactly as a plain run would, and
+    the order is the order that schedule started the activities; the rule's
+    values only break ties between activities started at the same time.
+    """
     if pert.priorities:
         return dict(pert.priorities)
-    rule_values = _baseline_priorities(pert, priority_rule)
-    pert.priorities = rule_values
-    pert.calculateScheduleWithResources(sgs, priority_rule='')
+    rule_values = _baseline_priorities(pert, priority_rule)   # also checks the rule is static
+    pert.calculateScheduleWithResources(sgs, priority_rule=priority_rule)
     return plan_order_priorities(schedule_start_hours(pert), rule_values)
 
 
@@ -642,7 +858,11 @@ def _quiet(logger_name: str, level: int = logging.ERROR):
 
 
 def _run_samples(pert, ids, draws, columns, sgs, run_rule, seed) -> dict:
-    """Run the samples in ``columns`` of ``draws`` on ``pert``; return tallies."""
+    """Run samples ``columns`` on ``pert``; return tallies.
+
+    ``draws`` holds one column per entry of ``columns`` (in that order);
+    ``columns`` are the samples' numbers, which key the scheduler's seed.
+    """
     finishes = np.full(len(columns), np.inf)
     on_chain: Dict[str, int] = {}
     window_missed: Dict[str, int] = {}
@@ -650,7 +870,7 @@ def _run_samples(pert, ids, draws, columns, sgs, run_rule, seed) -> dict:
     n_incomplete = 0
     with _quiet(type(pert).__module__):
         for j, k in enumerate(columns):
-            pert.set_durations({tid: float(draws[row, k]) for row, tid in enumerate(ids)},
+            pert.set_durations({tid: float(draws[row, j]) for row, tid in enumerate(ids)},
                                extended_metrics=False)
             random.seed(_scheduler_seed(seed, k))
             res = pert.calculateScheduleWithResources(sgs, priority_rule=run_rule)
@@ -688,6 +908,20 @@ def auto_workers(n_samples: int, seconds_per_sample: float,
     One process when the samples would take less than
     ``AUTO_PARALLEL_MIN_SECONDS`` in one process; otherwise up to every core,
     keeping at least ``AUTO_MIN_SAMPLES_PER_WORKER`` samples per worker.
+
+    Parameters
+    ----------
+    n_samples : int
+        Number of samples to run.
+    seconds_per_sample : float
+        Estimated time of one sample (the planned schedule's run time).
+    cpu_count : int, optional
+        Cores to use; default ``os.cpu_count()``.
+
+    Returns
+    -------
+    int
+        Number of processes, at least 1.
     """
     cores = cpu_count or os.cpu_count() or 1
     if cores < 2 or n_samples * max(seconds_per_sample, 0.0) < AUTO_PARALLEL_MIN_SECONDS:
@@ -708,18 +942,22 @@ def _run_parallel(pert, ids, draws, n_samples, n_workers, sgs, run_rule, seed):
     chunks = np.array_split(np.arange(n_samples), n_workers)
     try:
         with ProcessPoolExecutor(max_workers=n_workers) as pool:
+            # Each worker gets only its own samples' draws.
             return list(pool.map(_worker, [pert_bytes] * n_workers, [ids] * n_workers,
-                                 [draws] * n_workers, [c.tolist() for c in chunks],
+                                 [draws[:, c] for c in chunks], [c.tolist() for c in chunks],
                                  [sgs] * n_workers, [run_rule] * n_workers,
                                  [seed] * n_workers))
-    except (BrokenProcessPool, OSError, RuntimeError) as exc:
+    except (BrokenProcessPool, OSError) as exc:
+        # Only failures to run the workers fall back; an error raised by a
+        # sample itself (in the worker) propagates as it would in one process.
         if _starting_worker():
             # Inside a worker that is importing an unguarded script: fail fast so
             # the worker exits and only the main process falls back.
             raise
         logger.warning(
             "Monte Carlo: worker processes could not run (%s: %s); running the %d samples "
-            "in one process.  A script that uses workers on macOS or Windows needs an "
+            "in one process.  A script that uses workers where processes are spawned (macOS, "
+            "Windows, and Linux from Python 3.14) needs an "
             "'if __name__ == \"__main__\":' guard.", type(exc).__name__, exc, n_samples)
         return None
 
@@ -737,8 +975,9 @@ def run_monte_carlo(pert, distributions: Mapping[str, Union[Distribution, Mappin
     pert : Pert
         Plan with resource pools and ``startTime`` set.  Its durations and
         priorities are restored on return; its schedule state (start/end
-        times) is that of the last sample, so rerun the scheduler to get the
-        planned schedule back.
+        times) is that of the last run in this process (the last sample with
+        one process, the planned schedule with several), so rerun the
+        scheduler to get the planned schedule back.
     distributions : mapping
         ``{task_id: distribution}``, each an :class:`Empirical`,
         :class:`ThreePoint` or :class:`LogNormal`, or its JSON form (see
@@ -789,7 +1028,8 @@ def run_monte_carlo(pert, distributions: Mapping[str, Union[Distribution, Mappin
                                 or n_workers < 1):
         raise ValueError(f"n_workers must be a positive int or 'auto', got {n_workers!r}")
     if priority_policy not in PRIORITY_POLICIES:
-        raise ValueError(f"priority_policy must be one of {PRIORITY_POLICIES}, got {priority_policy!r}")
+        raise ValueError(f"priority_policy must be one of {PRIORITY_POLICIES}, "
+                         f"got {priority_policy!r}")
     if not pert.startTime:
         raise ValueError("pert.startTime must be set before running the Monte Carlo")
     if not distributions:
