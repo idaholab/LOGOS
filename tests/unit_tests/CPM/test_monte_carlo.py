@@ -370,6 +370,68 @@ class TestRunnerContract:
         assert a.criticality == b.criticality
         assert _durations(p) == {x.name: x.duration for x in p.forwardDict}
 
+    @pytest.mark.parametrize("kwargs", [
+        {"sgs": "max_use_res_shuffled"},
+        {"sgs": "max_use_res_shuffled", "priority_policy": "per_sample"},
+        {"priority_rule": "random", "priority_policy": "per_sample"},
+    ])
+    def test_randomized_strategies_are_reproducible(self, kwargs):
+        # The scheduler's own randomness (shuffled dispatch, the 'random' rule) is
+        # seeded per sample: the same seed gives the same result on the same plan,
+        # in one process or several, and the caller's random state is untouched.
+        p = _load(EXAMPLE_10)
+        random.seed(123)
+        expected_next = random.random()
+        random.seed(123)
+        a = run_monte_carlo(p, _spread(p), n_samples=16, seed=4, **kwargs)
+        assert random.random() == expected_next
+        b = run_monte_carlo(p, _spread(p), n_samples=16, seed=4, **kwargs)
+        c = run_monte_carlo(p, _spread(p), n_samples=16, seed=4, n_workers=3, **kwargs)
+        for other in (b, c):
+            assert np.array_equal(a.finish_hours, other.finish_hours)
+            assert a.criticality == other.criticality
+            assert a.planned_duration == other.planned_duration
+
+    def test_the_scheduler_randomness_matters_here(self):
+        # Guards the test above: with these settings the scheduler's random draws
+        # do change the result, so seeding them is what makes the runs agree.
+        p = _load(EXAMPLE_10)
+        kwargs = {"priority_rule": "random", "priority_policy": "per_sample"}
+        draws = _spread(p)
+        a = run_monte_carlo(p, draws, n_samples=16, seed=4, **kwargs)
+        monte_carlo_seed = monte_carlo._scheduler_seed
+        try:
+            monte_carlo._scheduler_seed = lambda seed, sample: monte_carlo_seed(seed + 1, sample)
+            b = run_monte_carlo(p, draws, n_samples=16, seed=4, **kwargs)
+        finally:
+            monte_carlo._scheduler_seed = monte_carlo_seed
+        assert not np.array_equal(a.finish_hours, b.finish_hours)
+
+    def test_an_incomplete_plan_is_not_reported_as_a_finish(self, caplog):
+        # One activity needs more crew than the plan ever has: the planned schedule
+        # cannot complete, so it has no finish to compare the samples against.
+        data = json.load(open(EXAMPLE_10))
+        task = next(t for t in data["tasks"] if t.get("required_resources"))
+        task["required_resources"][0]["crew_count"] = 999
+        p = Pert(outage_data=OutageData.from_dict(data))
+        p.generateInfo()
+        with caplog.at_level("WARNING", logger="CPM.monte_carlo"):
+            r = run_monte_carlo(p, _spread(p), n_samples=8, seed=1)
+        assert r.planned_complete is False
+        assert r.planned_duration == math.inf
+        d = r.to_dict()
+        assert d["planned_complete"] is False
+        assert d["planned_duration_hours"] is None
+        assert d["probability_of_meeting_plan"] is None
+        json.dumps(d)
+        assert "planned schedule itself completes only" in caplog.text
+
+    def test_a_complete_plan_is_flagged_complete(self):
+        p = _load(EXAMPLE_10)
+        r = run_monte_carlo(p, _spread(p), n_samples=4, seed=1)
+        assert r.planned_complete is True and math.isfinite(r.planned_duration)
+        assert r.to_dict()["planned_complete"] is True
+
     @pytest.mark.parametrize("kwargs,exc", [
         ({"n_samples": 0}, ValueError),
         ({"n_samples": 2.5}, ValueError),
@@ -763,7 +825,7 @@ class TestMatchesRavenWorkflow:
 @pytest.mark.slow
 def test_timing_on_a_2000_activity_outage():
     """
-    Smoke-level timing check for plan item 1.1 on a synthetic outage of
+    Smoke-level timing check on a synthetic outage of
     2,000 activities and four crews.  The bound is generous (CI machines
     vary); the measured time per sample is printed for the record.
     """

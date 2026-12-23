@@ -2,6 +2,48 @@
 
 ## [Unreleased]
 
+### Fix — Monte Carlo runs with a randomized strategy are reproducible (2026-12-22)
+
+`sgs='max_use_res_shuffled'` and the `random` priority rule draw from Python's
+`random` module, which was seeded only when the plan was built: the same seed
+gave different results on a second run, and parallel runs differed from serial
+ones. `run_monte_carlo` now seeds `random` from the seed and the sample number
+before the planned run and every sample, and restores the caller's `random`
+state on return.
+
+- Tests: `test_monte_carlo.py::TestRunner::test_randomized_strategies_are_reproducible`
+  (serial against three workers, shuffled strategy and `random` rule).
+
+### Fix — an incomplete planned schedule is reported as not finished (2026-12-22)
+
+When the planned schedule itself could not complete every activity,
+`planned_duration` was the partial schedule's end, so the plan looked finite and
+`probability_of_meeting_plan` was meaningless. The run now logs a warning,
+sets `MonteCarloResult.planned_complete = False` and `planned_duration = inf`;
+`to_dict` reports `planned_complete`, and `null` for the planned duration and
+`probability_of_meeting_plan`.
+
+### Fix — crossing a gap no longer depends on unrelated activities (2026-12-22)
+
+The gap rule below was applied to every cell of the capacity snapshot, and the
+snapshot's cells are cut at the ends of all running work. So whether an activity
+could start before a gap and run on through it depended on whether an unrelated
+activity happened to end inside the gap: one such activity moved a 25 h job from
+0 h to 20 h. A cell wholly inside a gap also read 0 (also on `devel`), so two
+unrelated activities ending in the gap had the same effect.
+
+- The start rule now applies only to the cell where the candidates start.
+- Later cells keep the range minimum, and a cell wholly inside a gap between
+  two periods does not limit work running through it
+  (`outage_data.NO_LIMIT_IN_GAP`).
+- `get_*_in_cell` take `starts_here` (default `True`, the start rule).
+- Of 102 schedules checked (the demo outage, 24 random plans and the example
+  plans, three strategies), one random plan finishes 1.5 h earlier; the demo
+  outage and every example plan are unchanged.
+- Tests: `test_snapshot_speedups.py::TestAvailabilityGaps`
+  (`test_crossing_a_gap_does_not_depend_on_unrelated_work`,
+  `test_a_cell_inside_a_gap_does_not_limit_running_work`).
+
 ### Behavior change — work does not start in a gap between availability periods (2026-12-22)
 
 An activity now starts only at a time that lies inside an availability period
@@ -21,7 +63,7 @@ HP_TECH is available from 08:00; it now starts at 08:00).
   outage's schedule and forecast are unchanged.
 - Tests: `test_snapshot_speedups.py::TestAvailabilityGaps`.
 
-### Performance — capacity snapshots about 1.6x faster per Monte Carlo sample (2026-12-22)
+### Performance — capacity snapshots 1.2x to 1.5x faster per Monte Carlo sample (2026-12-22)
 
 `_build_capacity_snapshots` was 55% of a Monte Carlo sample's time, and 45% of
 scheduling events selected nothing.
@@ -31,8 +73,13 @@ scheduling events selected nothing.
   lookup per cell; consumption is applied over an index range.
 - `_no_candidate_can_start` skips the snapshot when crew counts alone
   (`availability_upper_bound`) rule out every candidate.
-- 3,000-activity synthetic outage: 0.47 → 0.30 s per sample. 1,305 schedules
-  (87 plans × 5 strategies × 3 duration sets) are identical to the old code.
+- Measured with `doc/demos/rcpsp/comp_perf/benchmark_monte_carlo.py` (one
+  process, best of 3), before → after: demo outage 0.0108 → 0.0070 s per sample
+  (1.5x); synthetic 1,000 activities 0.144 → 0.114 s (1.3x); synthetic 3,000
+  activities 0.597 → 0.511 s (1.2x). An earlier figure of 1.6x (0.47 → 0.30 s)
+  came from a plan that was not kept; these replace it.
+- 1,305 schedules (87 plans × 5 strategies × 3 duration sets) are identical to
+  the old code.
 - Tests: `test_snapshot_speedups.py` compares the grid methods with the range
   lookups and whole schedules (including the critical chain, total float,
   knapsack and look-ahead strategies, and re-plans) with each speedup off.

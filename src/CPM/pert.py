@@ -4197,13 +4197,18 @@ class Pert:
         # time-invariant pools the min over the cell equals the point value, so
         # this is a no-op on the common path.
         #
-        # A cell that starts in a gap between availability periods is 0: work
-        # cannot start before the crew, equipment or location is there, even if
-        # the cell reaches into the next period (``*_in_cell``; joins of at most
+        # The first cell is where the candidates start: it is 0 when it starts
+        # in a gap between availability periods, because work cannot start
+        # before the crew, equipment or location is there, even if the cell
+        # reaches into the next period (``*_in_cell``; joins of at most
         # ``outage_data.GAP_TOLERANCE``, such as 23:59:59 → 00:00:00, are not
         # gaps).  Availability boundaries are scheduling events, so the work is
-        # reconsidered when the next period begins.  Work already running may
-        # continue into a gap, as before.
+        # reconsidered when the next period begins.  Later cells are work
+        # already running, which may continue into a gap: they keep the range
+        # minimum, and a cell wholly inside a gap between two periods does not
+        # limit it (``outage_data.NO_LIMIT_IN_GAP``).  Otherwise whether work
+        # may cross a gap would depend on whether unrelated activities happen
+        # to end inside it, splitting the gap into cells.
         #
         # The pools' ``*_on_grid`` methods apply that rule to the whole grid in
         # one pass (values are identical to the per-cell calls); the per-cell
@@ -4229,22 +4234,29 @@ class Pert:
                 eq_vals[eq_id] = []
             for loc_id in locs.get_all_location_ids():
                 loc_task_vals[loc_id], loc_worker_vals[loc_id] = [], []
-            crew_cell = getattr(crew, 'get_availability_in_cell', crew.get_availability_in_range)
-            equip_cell = getattr(equip, 'get_availability_in_cell', equip.get_availability_in_range)
-            locs_cell = getattr(locs, 'get_capacity_in_cell', locs.get_capacity_in_range)
+            def cell_fn(pool, cell_name, range_name, starts_here):
+                # Pools without ``*_in_cell`` fall back to the plain range minimum.
+                cell = getattr(pool, cell_name, None)
+                if cell is None:
+                    return getattr(pool, range_name)
+                return lambda key, a, b: cell(key, a, b, starts_here=starts_here)
             for i, h in enumerate(grid):
                 nxt = grid[i + 1] if i + 1 < len(grid) else h
                 has_cell = nxt > h
+                starts_here = i == 0           # the start rule applies at the start only
+                crew_fn = cell_fn(crew, 'get_availability_in_cell', 'get_availability_in_range', starts_here)
+                equip_fn = cell_fn(equip, 'get_availability_in_cell', 'get_availability_in_range', starts_here)
+                locs_fn = cell_fn(locs, 'get_capacity_in_cell', 'get_capacity_in_range', starts_here)
                 for skill in res_vals:
                     res_vals[skill].append(
-                        crew_cell(skill, h, nxt)
+                        crew_fn(skill, h, nxt)
                         if has_cell else crew.get_availability(skill, h))
                 for eq_id in eq_vals:
                     eq_vals[eq_id].append(
-                        equip_cell(eq_id, h, nxt)
+                        equip_fn(eq_id, h, nxt)
                         if has_cell else equip.get_availability(eq_id, h))
                 for loc_id in loc_task_vals:
-                    cap = (locs_cell(loc_id, h, nxt)
+                    cap = (locs_fn(loc_id, h, nxt)
                            if has_cell else locs.get_capacity(loc_id, h))
                     loc_task_vals[loc_id].append(cap['max_tasks'])
                     loc_worker_vals[loc_id].append(cap.get('max_workers'))  # None = unlimited

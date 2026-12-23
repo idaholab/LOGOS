@@ -19,7 +19,7 @@ from datetime import datetime, timedelta
 import pytest
 
 from conftest import REPO_ROOT, SCHEMA_PATH
-from CPM.outage_data import OutageData
+from CPM.outage_data import NO_LIMIT_IN_GAP, OutageData
 from CPM.pert import Pert
 
 T0 = datetime(2027, 1, 1)
@@ -28,6 +28,10 @@ STRATEGIES = [("max_use_res_ranked", None), ("max_use_res_ranked", "LF"), ("firs
               ("max_use_res_shuffled", None)]
 # The snapshot is also built by these, but they do not use the pre-check.
 SNAPSHOT_ONLY = [("md_knapsack", None), ("look_ahead", None)]
+
+
+def _at(hours):
+    return T0 + timedelta(hours=hours)
 
 
 def _ts(hours):
@@ -145,17 +149,21 @@ class TestGridMethods:
         rng = random.Random(seed)
         for _ in range(25):
             grid = _random_grid(rng)
-            cells = list(zip(grid, grid[1:]))
+            # The first cell is where work starts; later cells are work already running.
+            cells = [(a, b, i == 0) for i, (a, b) in enumerate(zip(grid, grid[1:]))]
             for skill in data.crew_pool.get_all_skills():
-                expect = [data.crew_pool.get_availability_in_cell(skill, a, b) for a, b in cells]
+                expect = [data.crew_pool.get_availability_in_cell(skill, a, b, first)
+                          for a, b, first in cells]
                 expect.append(data.crew_pool.get_availability(skill, grid[-1]))
                 assert data.crew_pool.availability_on_grid(skill, grid) == expect
             for eq in data.equipment_pool.get_all_equipment_ids():
-                expect = [data.equipment_pool.get_availability_in_cell(eq, a, b) for a, b in cells]
+                expect = [data.equipment_pool.get_availability_in_cell(eq, a, b, first)
+                          for a, b, first in cells]
                 expect.append(data.equipment_pool.get_availability(eq, grid[-1]))
                 assert data.equipment_pool.availability_on_grid(eq, grid) == expect
             for loc in data.location_pool.get_all_location_ids():
-                caps = [data.location_pool.get_capacity_in_cell(loc, a, b) for a, b in cells]
+                caps = [data.location_pool.get_capacity_in_cell(loc, a, b, first)
+                        for a, b, first in cells]
                 caps.append(data.location_pool.get_capacity(loc, grid[-1]))
                 tasks, workers = data.location_pool.capacity_on_grid(loc, grid)
                 assert tasks == [c["max_tasks"] for c in caps]
@@ -217,7 +225,11 @@ class _WithoutGridMethods:
         self.per_cell_calls = 0
 
     def __getattr__(self, name):
-        if name in self._HIDDEN:
+        # Only called for names not found normally.  Guard ``_pool`` and dunder
+        # lookups: ``copy.deepcopy`` builds the copy without ``__init__`` and
+        # probes ``__deepcopy__`` / ``__setstate__``, which would otherwise
+        # recurse through ``self._pool`` forever.
+        if name in self._HIDDEN or name == "_pool" or name.startswith("__"):
             raise AttributeError(name)
         attr = getattr(self._pool, name)
         if name in self._PER_CELL:
@@ -383,6 +395,60 @@ class TestAvailabilityGaps:
     def test_work_already_started_may_run_into_a_gap(self):
         # Starts at 7 h with the crew there and runs past the 10 h period end, as before.
         assert _gap_plan([(0, 10, 2), (14, 200, 2)], first=7.0) == (7.0, 11.0)
+
+    @pytest.mark.parametrize("unrelated", [[], [12.0], [12.0, 15.0], [11.0, 13.0, 16.0]])
+    def test_crossing_a_gap_does_not_depend_on_unrelated_work(self, unrelated):
+        # Q needs crew X for 25 h; X is there 0-10 h and from 20 h.  Unrelated jobs
+        # on crew Y that end inside X's gap split it into snapshot cells; they must
+        # not stop Q from starting at 0 h and running on through the gap.
+        tasks = [{"task_id": "Q", "description": "Q", "duration": 25, "successors": [],
+                  "is_hold_point": False, "required_equipment": [],
+                  "required_resources": [{"skill_type": "X", "crew_count": 1}]}]
+        tasks += [{"task_id": f"U{i}", "description": "unrelated", "duration": d, "successors": [],
+                   "is_hold_point": False, "required_equipment": [],
+                   "required_resources": [{"skill_type": "Y", "crew_count": 1}]}
+                  for i, d in enumerate(unrelated)]
+        data = {
+            "outage": {"outage_id": "G", "start_date": "2027-01-01", "target_end_date": "2027-02-01",
+                       "working_hours_per_day": 24},
+            "tasks": tasks,
+            "resources": [
+                {"skill_type": "X", "availability_periods": [
+                    {"start_date": _ts(0), "end_date": _ts(10), "available_count": 1},
+                    {"start_date": _ts(20), "end_date": _ts(700), "available_count": 1}]},
+                {"skill_type": "Y", "availability_periods": [
+                    {"start_date": _ts(0), "end_date": _ts(700), "available_count": 3}]}],
+            "equipment": [], "locations": []}
+        pert = Pert(outage_data=OutageData.from_dict(data))
+        pert.generateInfo()
+        logging.disable(logging.CRITICAL)
+        try:
+            pert.calculateScheduleWithResources()
+        finally:
+            logging.disable(logging.NOTSET)
+        q = next(a for a in pert.forwardDict if a.returnName() == "Q")
+        assert q.returnAbsTimes() == (T0, T0 + timedelta(hours=25))
+
+    def test_a_cell_inside_a_gap_does_not_limit_running_work(self):
+        data = OutageData.from_dict({
+            "outage": {"outage_id": "G", "start_date": "2027-01-01", "target_end_date": "2027-02-01",
+                       "working_hours_per_day": 24},
+            "tasks": [{"task_id": "A", "duration": 1, "successors": [], "required_resources": [],
+                       "required_equipment": [], "is_hold_point": False}],
+            "resources": [{"skill_type": "M", "availability_periods": [
+                {"start_date": _ts(0), "end_date": _ts(10), "available_count": 3},
+                {"start_date": _ts(20), "end_date": _ts(30), "available_count": 2}]}],
+            "equipment": [], "locations": []})
+        pool = data.crew_pool
+        grid = [_at(h) for h in (5, 12, 15, 25, 40)]
+        # start cell | inside the gap | inside the gap | in the second period | the last point
+        assert pool.availability_on_grid("M", grid) == [3, NO_LIMIT_IN_GAP, 2, 2, 0]
+        # Work cannot start inside the gap, but work running through it is not limited.
+        assert pool.get_availability_in_cell("M", _at(12), _at(15)) == 0
+        assert pool.get_availability_in_cell("M", _at(12), _at(15), starts_here=False) \
+            == NO_LIMIT_IN_GAP
+        # After the last period nothing is available, running or not.
+        assert pool.get_availability_in_cell("M", _at(35), _at(40), starts_here=False) == 0
 
     def test_equipment_and_locations_follow_the_same_rule(self):
         crew = [(0, 200, 2)]

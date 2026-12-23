@@ -71,9 +71,10 @@ Parallel runs
 -------------
 ``n_workers`` spreads the samples over processes; ``n_workers='auto'`` uses
 the machine's cores when the run is long enough to pay for starting them
-(estimated from the planned schedule, which is run first).  The draws are
-fixed before the split, so the result does not depend on the number of
-workers.  On platforms that start processes by *spawning* (macOS and Windows),
+(estimated from the planned schedule, which is run first).  The draws, and
+the scheduler's ``random`` seed for every sample (used by the shuffled
+strategy and the ``random`` rule), are fixed before the split, so the result
+does not depend on the number of workers.  On platforms that start processes by *spawning* (macOS and Windows),
 a script that calls :func:`run_monte_carlo` with workers must guard its entry
 point with ``if __name__ == "__main__":``.  If the worker processes cannot be
 started the run falls back to a single process, with a warning.
@@ -86,6 +87,7 @@ import math
 import multiprocessing
 import os
 import pickle
+import random
 import time
 import zlib
 from concurrent.futures import ProcessPoolExecutor
@@ -407,7 +409,10 @@ class MonteCarloResult:
         Project finish of every sample, ``inf`` for an incomplete one.
     planned_duration : float
         Resource-constrained finish with the planned durations and the same
-        priority policy, i.e. the single-date plan.
+        priority policy, i.e. the single-date plan; ``inf`` when that
+        schedule does not complete every activity (``planned_complete``).
+    planned_complete : bool
+        Whether the planned schedule completes every activity.
     planned_cpm_duration : float
         Unconstrained critical-path length with the planned durations.
     criticality : dict
@@ -443,6 +448,7 @@ class MonteCarloResult:
     window_missed: Dict[str, int] = field(default_factory=dict)
     blocked: Dict[str, int] = field(default_factory=dict)
     n_workers: int = 1
+    planned_complete: bool = True
 
     @property
     def n_completed(self) -> int:
@@ -492,15 +498,18 @@ class MonteCarloResult:
             'priority_rule': self.priority_rule,
             'priority_policy': self.priority_policy,
             'start_time': self.start_time.isoformat(),
-            'planned_duration_hours': self.planned_duration,
+            'planned_complete': self.planned_complete,
+            'planned_duration_hours': (self.planned_duration
+                                       if math.isfinite(self.planned_duration) else None),
             'planned_cpm_duration_hours': self.planned_cpm_duration,
             'criticality': dict(self.criticality),
             'distributions': dict(self.distributions),
             'elapsed_seconds': self.elapsed_seconds,
             'n_workers': self.n_workers,
         }
-        out['probability_of_meeting_plan'] = \
+        out['probability_of_meeting_plan'] = (
             self.probability_of_finishing_by(self.planned_duration)
+            if math.isfinite(self.planned_duration) else None)
         done = self.finish_hours[np.isfinite(self.finish_hours)]
         out['mean_hours_completed'] = float(np.mean(done)) if len(done) else None
         out['std_hours_completed'] = float(np.std(done)) if len(done) else None
@@ -515,6 +524,22 @@ class MonteCarloResult:
 # ---------------------------------------------------------------------------
 # Runner
 # ---------------------------------------------------------------------------
+
+_SCHEDULER_STREAM = 0x5C4ED
+
+
+def _scheduler_seed(seed: int, sample: Optional[int]) -> int:
+    """Seed for Python's ``random`` before one schedule run.
+
+    The scheduler's randomized strategies (``sgs='max_use_res_shuffled'``,
+    ``priority_rule='random'``) draw from the ``random`` module.  Seeding it
+    from ``(seed, sample index)`` before every run makes each sample
+    reproducible and the same in every worker, so results do not depend on
+    ``n_workers``.  ``sample=None`` is the planned run.
+    """
+    key = 0 if sample is None else int(sample) + 1
+    return int(np.random.SeedSequence([seed, _SCHEDULER_STREAM, key]).generate_state(1, np.uint64)[0])
+
 
 def _task_stream(seed: int, task_id: str) -> np.random.Generator:
     # One stream per activity, keyed by its id: adding or removing another
@@ -616,7 +641,7 @@ def _quiet(logger_name: str, level: int = logging.ERROR):
         lg.setLevel(old)
 
 
-def _run_samples(pert, ids, draws, columns, sgs, run_rule) -> dict:
+def _run_samples(pert, ids, draws, columns, sgs, run_rule, seed) -> dict:
     """Run the samples in ``columns`` of ``draws`` on ``pert``; return tallies."""
     finishes = np.full(len(columns), np.inf)
     on_chain: Dict[str, int] = {}
@@ -627,6 +652,7 @@ def _run_samples(pert, ids, draws, columns, sgs, run_rule) -> dict:
         for j, k in enumerate(columns):
             pert.set_durations({tid: float(draws[row, k]) for row, tid in enumerate(ids)},
                                extended_metrics=False)
+            random.seed(_scheduler_seed(seed, k))
             res = pert.calculateScheduleWithResources(sgs, priority_rule=run_rule)
             for tid in {v.get('activity') for v in res.get('window_violations') or []}:
                 if tid is not None:
@@ -644,9 +670,9 @@ def _run_samples(pert, ids, draws, columns, sgs, run_rule) -> dict:
             'n_incomplete': n_incomplete}
 
 
-def _worker(pert_bytes, ids, draws, columns, sgs, run_rule) -> dict:
+def _worker(pert_bytes, ids, draws, columns, sgs, run_rule, seed) -> dict:
     # Runs in a child process on its own copy of the plan.
-    return _run_samples(pickle.loads(pert_bytes), ids, draws, columns, sgs, run_rule)
+    return _run_samples(pickle.loads(pert_bytes), ids, draws, columns, sgs, run_rule, seed)
 
 
 def _merge_counts(into: Dict[str, int], part: Mapping[str, int]) -> None:
@@ -674,7 +700,7 @@ def _starting_worker() -> bool:
     return bool(getattr(multiprocessing.current_process(), '_inheriting', False))
 
 
-def _run_parallel(pert, ids, draws, n_samples, n_workers, sgs, run_rule):
+def _run_parallel(pert, ids, draws, n_samples, n_workers, sgs, run_rule, seed):
     """Samples split over ``n_workers`` processes; ``None`` if they cannot start."""
     # The plan is pickled after the baseline priorities are set, so every
     # worker schedules with the same fixed order.
@@ -684,7 +710,8 @@ def _run_parallel(pert, ids, draws, n_samples, n_workers, sgs, run_rule):
         with ProcessPoolExecutor(max_workers=n_workers) as pool:
             return list(pool.map(_worker, [pert_bytes] * n_workers, [ids] * n_workers,
                                  [draws] * n_workers, [c.tolist() for c in chunks],
-                                 [sgs] * n_workers, [run_rule] * n_workers))
+                                 [sgs] * n_workers, [run_rule] * n_workers,
+                                 [seed] * n_workers))
     except (BrokenProcessPool, OSError, RuntimeError) as exc:
         if _starting_worker():
             # Inside a worker that is importing an unguarded script: fail fast so
@@ -721,7 +748,9 @@ def run_monte_carlo(pert, distributions: Mapping[str, Union[Distribution, Mappin
         Number of samples (default 1000).
     seed : int, optional
         Seed for reproducible runs; generated (and reported in the result)
-        when omitted.
+        when omitted.  It also seeds Python's ``random`` module before the
+        planned run and every sample (for the randomized strategies); the
+        caller's ``random`` state is restored on return.
     sgs : str, optional
         Schedule generation scheme passed to the scheduler.
     priority_rule : str, optional
@@ -737,9 +766,10 @@ def run_monte_carlo(pert, distributions: Mapping[str, Union[Distribution, Mappin
         Processes to spread the samples over (default 1: run in this
         process).  ``'auto'`` uses up to every core when the samples are
         estimated to take more than ``AUTO_PARALLEL_MIN_SECONDS`` in one
-        process, and one process otherwise (see the module docstring).  Each worker gets its own copy of the plan; the draws are
-        fixed per sample before the split, so the result does not depend on
-        ``n_workers``.
+        process, and one process otherwise (see the module docstring).
+        Each worker gets its own copy of the plan; the draws and the
+        scheduler's random seed are fixed per sample before the split, so
+        the result does not depend on ``n_workers``.
 
     Returns
     -------
@@ -796,30 +826,39 @@ def run_monte_carlo(pert, distributions: Mapping[str, Union[Distribution, Mappin
     blocked: Dict[str, int] = {}
     n_incomplete = 0
     t0 = time.perf_counter()
+    random_state = random.getstate()      # restored on return: the caller's stream is untouched
 
     try:
         pert.generateInfo()
+        random.seed(_scheduler_seed(seed, None))
         if priority_policy == 'baseline':
             pert.priorities = _plan_of_record(pert, priority_rule, sgs)
             run_rule = ''
         else:
             run_rule = priority_rule
+        random.seed(_scheduler_seed(seed, None))
         t_base = time.perf_counter()
         base = pert.calculateScheduleWithResources(sgs, priority_rule=run_rule)
         seconds_per_sample = time.perf_counter() - t_base
-        planned_duration = float(base['scheduled_duration'])
+        planned_complete = base['n_completed'] >= base['n_activities']
+        planned_duration = float(base['scheduled_duration']) if planned_complete else math.inf
         planned_cpm = float(base['cpm_duration'])
+        if not planned_complete:
+            logger.warning(
+                "Monte Carlo: the planned schedule itself completes only %d of %d activities; "
+                "its finish is reported as not finished (inf)",
+                base['n_completed'], base['n_activities'])
 
         if n_workers == 'auto':
             n_workers = auto_workers(n_samples, seconds_per_sample)
         n_workers = min(n_workers, n_samples)
         parts = None
         if n_workers > 1:
-            parts = _run_parallel(pert, ids, draws, n_samples, n_workers, sgs, run_rule)
+            parts = _run_parallel(pert, ids, draws, n_samples, n_workers, sgs, run_rule, seed)
             if parts is None:
                 n_workers = 1
         if parts is None:
-            parts = [_run_samples(pert, ids, draws, range(n_samples), sgs, run_rule)]
+            parts = [_run_samples(pert, ids, draws, range(n_samples), sgs, run_rule, seed)]
         for part in parts:
             finishes[part['columns']] = part['finishes']
             n_incomplete += part['n_incomplete']
@@ -829,6 +868,7 @@ def run_monte_carlo(pert, distributions: Mapping[str, Union[Distribution, Mappin
     finally:
         pert.set_durations(planned)
         pert.priorities = original_priorities
+        random.setstate(random_state)
 
     elapsed = time.perf_counter() - t0
     n_done = n_samples - n_incomplete
@@ -855,4 +895,5 @@ def run_monte_carlo(pert, distributions: Mapping[str, Union[Distribution, Mappin
         window_missed=window_missed,
         n_workers=n_workers,
         blocked=blocked,
+        planned_complete=planned_complete,
     )

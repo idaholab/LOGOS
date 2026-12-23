@@ -89,6 +89,12 @@ activity identifier. Adding or removing another activity's distribution
 therefore leaves an activity's draws unchanged, so two scenarios with the same
 seed are compared on common random numbers.
 
+The scheduler's randomized strategies (``sgs='max_use_res_shuffled'`` and the
+``random`` priority rule) draw from Python's ``random`` module. Before the
+planned schedule and before every sample, that module is seeded from the seed
+and the sample number, so these runs are reproducible too, and the caller's
+``random`` state is restored on return.
+
 Task order: the priority policy
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -135,14 +141,21 @@ over completed samples only. The result names the cause:
 - ``window_missed``: ``{task_id: number of samples}`` in which the activity
   missed all its time windows.
 
+The planned schedule itself can be incomplete, for example when an activity
+needs more crew than the plan ever has. The run then logs a warning,
+``planned_complete`` is ``False`` and ``planned_duration`` is infinite; in
+``to_dict`` the planned duration and ``probability_of_meeting_plan`` are
+``null``.
+
 Parallel runs
 ~~~~~~~~~~~~~
 
 ``n_workers`` spreads the samples over processes. With ``n_workers='auto'``,
 the machine's cores are used when the run is long enough to pay for starting
 them, as estimated from the planned schedule. Every worker gets at least four
-samples. The draws are fixed before the samples are split, so the result does
-not depend on the number of workers.
+samples. The draws, and the scheduler's random state for every sample, are
+fixed before the samples are split, so the result does not depend on the
+number of workers, whatever the strategy.
 
 On macOS and Windows, processes are started by *spawning*. A script that calls
 ``run_monte_carlo`` with workers must then guard its entry point with
@@ -170,7 +183,8 @@ priority_rule, priority_policy, n_workers)`` accepts:
 - **n_workers**: a number of processes or ``'auto'`` (**default**: 1).
 
 The returned ``MonteCarloResult`` holds the finish of every sample
-(``finish_hours``), the single-date plan (``planned_duration``), the
+(``finish_hours``), the single-date plan (``planned_duration`` and
+``planned_complete``), the
 unconstrained critical-path length (``planned_cpm_duration``), the
 criticality index, the incomplete-sample counts, the seed, and the
 distributions used. Its methods are ``percentile``, ``percentiles``,
@@ -181,7 +195,10 @@ Performance
 ~~~~~~~~~~~
 
 On a synthetic outage of 3,000 activities competing for four crews, one sample
-takes about 0.3 s, so 1,000 samples take about 30 s on 12 cores. To make
+takes about 0.5 s in one process, so 1,000 samples take about a minute on 12
+cores; a sample of the 68-activity demo outage takes about 7 ms.
+``doc/demos/rcpsp/comp_perf/benchmark_monte_carlo.py`` reproduces these
+timings on any machine or version. To make
 per-sample updates cheap, ``set_durations(new_durations,
 extended_metrics=False)`` recomputes the CPM values at once and defers the
 extended priority metrics until a rule first reads them (see
