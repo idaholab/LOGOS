@@ -3,7 +3,7 @@
 """
 Emergent-work case study: unconstrained vs resource-constrained schedule impact.
 
-Risk platform plan item 1.4.  For the same emergent event, inserted at the same
+For the same emergent event, inserted at the same
 point of the same outage plan, with the same duration distribution and seed,
 DACKAR's outage pipeline (Stages A-G) is run twice:
 

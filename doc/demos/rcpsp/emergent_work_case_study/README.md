@@ -69,7 +69,7 @@ The run is seeded, so it reproduces exactly.
   plan of record, and the job joins when its predecessor finishes. That's the right
   baseline for the job's own effect, but a planner would re-sequence after the
   insertion. Large knock-on delays (the 79 h cases) are therefore an upper bound.
-  Re-planning on insertion is plan items 1.7 and 1.8.
+  Re-planning after an accepted insertion is planned follow-up work.
 - **Greedy dispatch.** The scheduler is a heuristic, so a small change can move a
   tight plan between its sequences. Keeping the plan's order removes most of that,
   and no insertion in this study gives a negative delay. A job of zero length

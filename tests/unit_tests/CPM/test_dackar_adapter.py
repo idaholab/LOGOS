@@ -254,12 +254,12 @@ class TestAssessInsertion:
         assert resp["finish_hours"]["p90"] == pytest.approx(resp["baseline_finish_hours"])
         assert resp["emergent_criticality"] == pytest.approx(0.0)
 
-    def test_without_a_distribution_no_samples_are_drawn(self, adapter):
+    def test_without_a_distribution_one_run_is_the_sample(self, adapter):
         resp = adapter.assess_insertion(_request(emergent_task={"duration_distribution": None}))
-        assert resp["n_samples"] == 0 and resp["seed"] is None
+        assert resp["n_samples"] == 1 and resp["n_incomplete"] == 0 and resp["seed"] is None
         p = resp["planned_finish_hours"]
         assert resp["finish_hours"] == {"p50": p, "p80": p, "p90": p}
-        assert any("no samples were drawn" in n for n in resp["notes"])
+        assert any("only sample" in n for n in resp["notes"])
 
     @pytest.mark.parametrize("dist", [
         {"type": "empirical", "values": [10.0, 20.0, 30.0], "weights": [0.2, 0.5, 0.3]},
@@ -286,6 +286,74 @@ class TestAssessInsertion:
     def test_malformed_requests_raise(self, adapter, over, err, match):
         with pytest.raises(err, match=match):
             adapter.assess_insertion(_request(**over))
+
+
+class TestPlansThatCannotFinish:
+
+    @pytest.mark.parametrize("dist", [None, {"type": "three_point", "low": 10.0, "mid": 20.0,
+                                             "high": 40.0}])
+    def test_a_job_that_can_never_start_has_no_finish(self, adapter, dist):
+        # 999 mechanics: the plan never has that many, so the job never starts.
+        resp = adapter.assess_insertion(_request(emergent_task={
+            "duration_distribution": dist,
+            "required_resources": [{"skill_type": "MECH", "crew_count": 999}]}))
+        assert resp["planned_finish_hours"] is None
+        assert resp["finish_hours"] == {"p50": None, "p80": None, "p90": None}
+        assert resp["n_incomplete"] == resp["n_samples"] >= 1
+        assert resp["emergent_criticality"] == 0.0
+        assert resp["probability_of_meeting_baseline"] == 0.0
+        assert not any("earlier than the baseline" in n for n in resp["notes"])
+        assert any("there is no planned finish" in n for n in resp["notes"])
+        json.dumps(resp, allow_nan=False)
+
+    def test_a_plan_that_cannot_finish_without_the_job_is_an_error(self, plan_json):
+        broken = copy.deepcopy(plan_json)
+        task = next(t for t in broken["tasks"] if t.get("required_resources"))
+        task["required_resources"][0]["crew_count"] = 50
+        ad = LogosScheduleAdapter({"RF-22": broken})
+        with pytest.raises(ValueError, match="cannot finish even without the emergent job"):
+            ad.assess_insertion(_request())
+
+
+class TestInsertionPoint:
+
+    def test_no_successor_means_before_end(self, adapter):
+        a = adapter.assess_insertion(_request(
+            emergent_task={"duration_distribution": None, "planned_duration_hours": 30.0},
+            insertion={"after_task_id": "T11", "before_task_id": None}))
+        b = adapter.assess_insertion(_request(
+            emergent_task={"duration_distribution": None, "planned_duration_hours": 30.0},
+            insertion={"after_task_id": "T11", "before_task_id": "END"}))
+        assert a["planned_finish_hours"] == b["planned_finish_hours"]
+        assert a["emergent_criticality"] == b["emergent_criticality"]
+
+    def test_a_job_that_delays_the_finish_is_on_the_chain(self, adapter):
+        # T11 with no successor used to leave the job off the path to END: the
+        # finish moved while the criticality read 0.
+        resp = adapter.assess_insertion(_request(
+            emergent_task={"duration_distribution": None, "planned_duration_hours": 200.0},
+            insertion={"after_task_id": "T11", "before_task_id": None}))
+        assert resp["planned_finish_hours"] > resp["baseline_finish_hours"]
+        assert resp["emergent_criticality"] == 1.0
+
+    def test_no_predecessor_means_after_start(self, adapter):
+        resp = adapter.assess_insertion(_request(
+            emergent_task={"duration_distribution": None, "planned_duration_hours": 4.0,
+                           "required_resources": []},
+            insertion={"after_task_id": None, "before_task_id": "END"}))
+        assert resp["planned_finish_hours"] == pytest.approx(resp["baseline_finish_hours"])
+
+    @pytest.mark.parametrize("after,before,match", [
+        ("END", None, "after 'END'"),
+        ("END", "END", "after 'END'"),
+        (None, "START", "before 'START'"),
+        ("T11", "START", "before 'START'"),
+        ("T11", "T11", "both 'T11'"),
+    ])
+    def test_impossible_insertion_points_raise(self, adapter, after, before, match):
+        with pytest.raises(ValueError, match=match):
+            adapter.assess_insertion(_request(
+                insertion={"after_task_id": after, "before_task_id": before}))
 
 
 # ---------------------------------------------------------------------------
@@ -404,6 +472,32 @@ class TestInsertTask:
 # ---------------------------------------------------------------------------
 # End to end: DACKAR Stage E through the adapter (skipped without DACKAR)
 # ---------------------------------------------------------------------------
+
+class TestDackarContract:
+    """Run only when DACKAR is importable: the copied keys and every kind of
+    response the adapter gives must pass DACKAR's own response check."""
+
+    @pytest.fixture()
+    def engine_mod(self):
+        return pytest.importorskip("dackar.outage.schedule_engine")
+
+    def test_required_keys_match_dackar(self, engine_mod):
+        assert tuple(engine_mod.RESPONSE_REQUIRED_KEYS) == RESPONSE_REQUIRED_KEYS
+
+    @pytest.mark.parametrize("over", [
+        {},
+        {"emergent_task": {"duration_distribution": None}},
+        {"emergent_task": {"required_resources": [{"skill_type": "MECH", "crew_count": 999}]}},
+        {"emergent_task": {"duration_distribution": None,
+                           "required_resources": [{"skill_type": "MECH", "crew_count": 999}]}},
+        {"insertion": {"after_task_id": "T11", "before_task_id": None}},
+        {"insertion": {"lead_hours": 6.0}},
+    ])
+    def test_every_response_passes_dackars_check(self, engine_mod, adapter, over):
+        resp = adapter.assess_insertion(_request(**over))
+        engine_mod.validate_response(resp)
+        json.dumps(resp, allow_nan=False)
+
 
 class TestDackarStageEEndToEnd:
 

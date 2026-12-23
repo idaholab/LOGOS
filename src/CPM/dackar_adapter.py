@@ -49,12 +49,20 @@ inserted ahead of it as a task that needs no resources).  Then:
 - ``baseline_finish_hours``: resource-constrained finish of the plan *without*
   the job, planned durations;
 - ``planned_finish_hours``: resource-constrained finish *with* the job at its
-  planned duration;
+  planned duration; ``None`` when that plan cannot finish (for example, the job
+  needs more crew than the plan ever has);
 - ``finish_hours``: P50 / P80 / P90 finish from :func:`~CPM.monte_carlo.run_monte_carlo`,
   sampling only the job's duration; ``None`` where incomplete samples reach
   the percentile;
 - ``emergent_criticality``: fraction of completed samples in which the job is
-  on the resource-constrained critical chain.
+  on the resource-constrained critical chain; 0.0 when no sample completes
+  (the P50 is then ``None`` and DACKAR does not read it).
+
+A missing ``before_task_id`` inserts the job before END and a missing
+``after_task_id`` after START; inserting after END or before START is
+rejected.  A plan that cannot finish even without the job raises
+``ValueError``, so DACKAR's Stage E falls back to its critical-path
+calculation with a note instead of blaming the job.
 
 All finishes are hours from the outage start.  Only the emergent job is
 uncertain here; plan-wide uncertainty is a separate forecast.
@@ -282,8 +290,8 @@ class LogosScheduleAdapter:
             }
 
         Without ``duration_distribution`` the job keeps its planned duration
-        and no samples are drawn (``finish_hours`` then all equal
-        ``planned_finish_hours``).
+        and one run at that duration is the only sample (``n_samples`` 1;
+        ``finish_hours`` then all equal ``planned_finish_hours``).
 
         Returns
         -------
@@ -300,7 +308,8 @@ class LogosScheduleAdapter:
         KeyError
             If the plan or an insertion task does not exist.
         ValueError
-            If the request is malformed.
+            If the request is malformed, the insertion point is after END or
+            before START, or the plan cannot finish even without the job.
         """
         outage_id = request.get('outage_id')
         if not outage_id:
@@ -331,6 +340,7 @@ class LogosScheduleAdapter:
         for tid in (after_id, before_id):
             if tid is not None and tid not in plan.task_to_activity:
                 raise KeyError(f"insertion task {tid!r} is not in the plan for {outage_id!r}")
+        after_id, before_id = self._insertion_point(plan, after_id, before_id)
         if task_id in plan.task_to_activity:
             raise ValueError(f"emergent task id {task_id!r} already exists in the plan")
 
@@ -356,8 +366,14 @@ class LogosScheduleAdapter:
         fix_order = self.priority_policy == 'baseline'
         if fix_order:
             baseline.priorities = _baseline_priorities(baseline, rule)
-        baseline_finish = float(
-            baseline.calculateScheduleWithResources(self.sgs, priority_rule=rule)['scheduled_duration'])
+        base_res = baseline.calculateScheduleWithResources(self.sgs, priority_rule=rule)
+        if base_res['n_completed'] < base_res['n_activities']:
+            # Every sample would be incomplete and the job would be blamed for it.
+            raise ValueError(
+                f"the plan for {outage_id!r} cannot finish even without the emergent job: "
+                f"the scheduler completes {base_res['n_completed']} of "
+                f"{base_res['n_activities']} activities")
+        baseline_finish = float(base_res['scheduled_duration'])
         plan_starts = _start_hours(baseline) if fix_order else None
 
         modified = plan.clone_for_analysis()
@@ -396,13 +412,23 @@ class LogosScheduleAdapter:
         dist = task.get('duration_distribution')
         if dist:
             distribution_from_dict(dist)  # fail fast with a clear message
+        # The plan with the job at its planned duration, same order as the
+        # samples: a job that can never start has no planned finish.
+        res = modified.calculateScheduleWithResources(self.sgs, priority_rule=rule)
+        planned_complete = res['n_completed'] >= res['n_activities']
+        planned_finish = float(res['scheduled_duration']) if planned_complete else None
+        if not planned_complete:
+            notes.append(
+                "With the job at its planned duration the plan cannot finish: the scheduler "
+                f"completes {res['n_completed']} of {res['n_activities']} activities, so there "
+                "is no planned finish.")
+        if dist:
             result = run_monte_carlo(modified, {task_id: dist}, n_samples=n_samples, seed=seed,
                                      sgs=self.sgs, priority_rule=rule,
                                      priority_policy=self.priority_policy,
                                      n_workers=self.n_workers)
             pct = result.percentiles([50, 80, 90])
             finish = {f"p{int(p)}": (h if math.isfinite(h) else None) for p, h in pct.items()}
-            planned_finish = float(result.planned_duration)
             out = {
                 'probability_of_meeting_baseline': result.probability_of_finishing_by(baseline_finish),
                 'emergent_criticality': float(result.criticality.get(task_id, 0.0)),
@@ -416,24 +442,24 @@ class LogosScheduleAdapter:
                 notes.append(f"{result.n_incomplete} of {result.n_samples} samples could not "
                              "finish every activity; they count as not finished.")
         else:
-            res = modified.calculateScheduleWithResources(self.sgs, priority_rule=rule)
-            complete = res['n_completed'] >= res['n_activities']
-            planned_finish = float(res['scheduled_duration'])
+            # One deterministic run counts as one sample (DACKAR's contract
+            # needs n_samples >= 1).
+            complete = planned_complete
             on_chain = any(a.name == task_id for a in modified.constrained_chain_set)
             finish = {k: (planned_finish if complete else None) for k in ('p50', 'p80', 'p90')}
             out = {
                 'probability_of_meeting_baseline': float(complete and planned_finish <= baseline_finish + 1e-9),
                 'emergent_criticality': float(on_chain) if complete else 0.0,
-                'n_samples': 0,
+                'n_samples': 1,
                 'n_incomplete': 0 if complete else 1,
                 'blocked': {} if complete else {a.name: 1 for a in modified._ready},
                 'seed': None,
                 'elapsed_seconds': 0.0,
             }
             notes.append("No duration distribution given: the job keeps its planned "
-                         "duration and no samples were drawn.")
+                         "duration and one run at that duration counts as the only sample.")
 
-        if planned_finish < baseline_finish - 1e-6:
+        if planned_finish is not None and planned_finish < baseline_finish - 1e-6:
             # Greedy dispatch is not monotone: the job can hold back a planned
             # task and so free a crew for work that matters more.
             notes.append(
@@ -460,6 +486,31 @@ class LogosScheduleAdapter:
         }
 
     # ── helpers ──────────────────────────────────────────────────────────
+
+    @staticmethod
+    def _insertion_point(plan: Pert, after_id: Optional[str],
+                         before_id: Optional[str]) -> Tuple[Optional[str], Optional[str]]:
+        """Resolve the insertion point against the plan's START and END.
+
+        A missing ``before_task_id`` means the job ends on the plan's finish,
+        so it is inserted before END (a job with no successor would not be on
+        the path to the finish, and its delay would not count); a missing
+        ``after_task_id`` means it can start at the outage start.  Inserting
+        after END, before START, or between a task and itself is rejected.
+        """
+        start = plan.startActivity.name if plan.startActivity is not None else None
+        end = plan.endActivity.name if plan.endActivity is not None else None
+        if end is not None and after_id == end:
+            raise ValueError(f"cannot insert a job after {end!r}, the plan's finish")
+        if start is not None and before_id == start:
+            raise ValueError(f"cannot insert a job before {start!r}, the plan's start")
+        if after_id is not None and after_id == before_id:
+            raise ValueError(f"insertion.after_task_id and before_task_id are both {after_id!r}")
+        if before_id is None:
+            before_id = end
+        if after_id is None:
+            after_id = start
+        return after_id, before_id
 
     def _plan_pert(self, outage_id: str, version: str) -> Pert:
         """Built network for the plan, rebuilt whenever its source changed.
