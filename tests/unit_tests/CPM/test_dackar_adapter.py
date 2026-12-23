@@ -424,11 +424,35 @@ class TestEarliestStart:
             adapter.assess_insertion(_request(insertion={"earliest_start_hours": value}))
 
 
+class TestPlannedSchedule:
+
+    def test_it_is_the_baseline_the_impact_is_measured_against(self, adapter):
+        sched = adapter.planned_schedule("RF-22", "working")
+        resp = adapter.assess_insertion(_request())
+        assert sched["finish_hours"] == pytest.approx(resp["baseline_finish_hours"]) == 319.0
+        starts = TestEarliestStart._starts(adapter)
+        assert {"START", "END", "T01", "T11"} <= set(sched["tasks"])
+        for task_id, times in sched["tasks"].items():
+            assert times["start_hours"] == pytest.approx(starts[task_id])
+            assert times["start_hours"] <= times["finish_hours"] <= sched["finish_hours"]
+        json.dumps(sched, allow_nan=False)
+
+    def test_durations_match_the_plan(self, adapter, plan_json):
+        sched = adapter.planned_schedule("RF-22")
+        for task in plan_json["tasks"][:10]:
+            t = sched["tasks"][task["task_id"]]
+            assert t["finish_hours"] - t["start_hours"] == pytest.approx(task["duration"])
+
+    def test_unknown_outage_raises(self, adapter):
+        with pytest.raises(KeyError):
+            adapter.planned_schedule("NOPE")
+
+
 class TestContractVersionAndShifts:
 
     def test_response_reports_its_version_and_day(self, adapter):
         resp = adapter.assess_insertion(_request(contract_version=CONTRACT_VERSION))
-        assert resp["contract_version"] == CONTRACT_VERSION == "1.1"
+        assert resp["contract_version"] == CONTRACT_VERSION == "1.2"
         assert resp["working_hours_per_day"] == 24
         assert not any("contract version" in n or "h a day" in n for n in resp["notes"])
 
@@ -690,6 +714,13 @@ class TestDackarContract:
 
     def test_required_keys_match_dackar(self, engine_mod):
         assert tuple(engine_mod.RESPONSE_REQUIRED_KEYS) == RESPONSE_REQUIRED_KEYS
+
+    def test_planned_schedule_passes_dackars_check(self, engine_mod, adapter):
+        if not hasattr(engine_mod, "validate_planned_schedule"):
+            pytest.skip("this DACKAR predates the planned-schedule method")
+        assert isinstance(adapter, engine_mod.PlannedScheduleProvider)
+        checked = engine_mod.validate_planned_schedule(adapter.planned_schedule("RF-22"))
+        assert checked["finish_hours"] == pytest.approx(319.0)
 
     def test_contract_version_matches_dackar(self, engine_mod):
         if not hasattr(engine_mod, "CONTRACT_VERSION"):

@@ -91,10 +91,11 @@ logger = logging.getLogger(__name__)
 ENGINE_NAME = 'logos.CPM.dackar_adapter'
 METHOD = 'resource_constrained_monte_carlo'
 
-CONTRACT_VERSION = '1.1'
+CONTRACT_VERSION = '1.2'
 """Version of DACKAR's schedule-engine contract this adapter implements
 (``dackar.outage.schedule_engine.CONTRACT_VERSION``).  1.1 adds the optional
-``insertion.earliest_start_hours`` and ``contract_version``."""
+``insertion.earliest_start_hours`` and ``contract_version``; 1.2 adds the
+optional :meth:`LogosScheduleAdapter.planned_schedule`."""
 
 DEFAULT_SKILL_ALIASES: Dict[str, str] = {
     'MECH': 'MECHANIC',
@@ -335,6 +336,48 @@ class LogosScheduleAdapter:
         return pert
 
     # ── Stage E: schedule_engine ─────────────────────────────────────────
+
+    def planned_schedule(self, outage_id: str, schedule_version: str = 'working') -> Dict[str, Any]:
+        """
+        The plan's resource-constrained schedule, without any emergent job.
+
+        DACKAR's Stage E uses it to choose where the job goes: the task
+        running when the job starts, and whether the job starts after the
+        planned finish.  It is the same baseline :meth:`assess_insertion`
+        measures against (same generation scheme, rule and order policy).
+
+        Parameters
+        ----------
+        outage_id : str
+            Outage whose plan to schedule.
+        schedule_version : str
+            Plan version, as in a request.
+
+        Returns
+        -------
+        dict
+            ``{"finish_hours": float, "tasks": {task_id: {"start_hours",
+            "finish_hours"}}}``, hours from the outage start; every scheduled
+            task, START and END included.
+
+        Raises
+        ------
+        KeyError
+            If there is no plan for the outage.
+        ValueError
+            If the plan cannot finish.
+        """
+        plan = self._plan_pert(outage_id, schedule_version or 'working')
+        baseline, finish = self._schedule_baseline(plan, outage_id)
+        t0 = baseline.startTime
+        tasks: Dict[str, Dict[str, float]] = {}
+        for name, act in baseline.task_to_activity.items():
+            start, end = getattr(act, 'startTime', None), getattr(act, 'endTime', None)
+            if start is None or end is None or t0 is None:
+                continue
+            tasks[name] = {'start_hours': (start - t0).total_seconds() / 3600.0,
+                           'finish_hours': (end - t0).total_seconds() / 3600.0}
+        return {'finish_hours': finish, 'tasks': tasks}
 
     def assess_insertion(self, request: Mapping[str, Any]) -> Dict[str, Any]:
         """

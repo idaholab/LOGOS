@@ -93,8 +93,8 @@ The run is seeded, so it reproduces exactly.
 ## Running it
 
 It needs a DACKAR checkout with the Stage E schedule-engine interface, contract
-version 1.1 (DACKAR commit `c527b47e` or later; the recorded results were made
-with `d739af3d` and are unchanged with `c527b47e`). The script also calls three private helpers, so a
+version 1.2 (DACKAR commit `fedb1003` or later; the recorded results were made
+with `d739af3d` and are unchanged with `fedb1003`). The script also calls three private helpers, so a
 change to them can break it without breaking either package's tests:
 LOGOS's `CPM.monte_carlo._baseline_priorities`, and the Millbrook Unit 2
 example's `_ground_truth` and `_activity`. By default the script looks for

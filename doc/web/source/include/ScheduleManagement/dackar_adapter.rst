@@ -28,6 +28,10 @@ DACKAR never imports LOGOS. Stage E takes three injected dependencies, and
      - Inserts the job into the plan and schedules it with crews and
        equipment, at the planned duration and over the job's duration
        distribution.
+   * - ``schedule_engine.planned_schedule(outage_id, version)`` (optional)
+     - Returns the plan's own resource-constrained start and finish times,
+       without the job. Stage E picks the insertion point on them instead of
+       the critical path.
 
 Wiring it in
 ^^^^^^^^^^^^
@@ -94,7 +98,7 @@ start.
        distribution, one run at the planned duration is the only sample.
    * - ``contract_version``
      - The contract version the adapter implements (``CONTRACT_VERSION``,
-       1.1). A request with a different major version gets a note.
+       1.2). A request with a different major version gets a note.
    * - ``working_hours_per_day``
      - The plan's working day. Under 24 h, LOGOS allows work only in that
        shift each day while durations count elapsed hours, so the finishes
